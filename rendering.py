@@ -37,6 +37,14 @@ def _error_message(e: Exception) -> str:
             return (f"Meta rate limit (code {code}) persisted after retries: {e.message} "
                     "Wait a few minutes before retrying.")
         if code == 100:
+            if 'product set' in (e.message or '').lower():
+                return (f"Meta rejected the request (code 100): {e.message} "
+                        "Meta revalidates an ad set's promoted catalog product set "
+                        "on every update, even one that only changes end_time or a "
+                        "budget. This usually means the token's system user has no "
+                        "access to the catalog (grant it in Business Settings > "
+                        "Users > System users > Add assets > Catalogs); a deleted "
+                        "or inaccessible product set fails the same way.")
             return (f"Meta rejected the request (code 100): {e.message} "
                     "Common causes: invalid field name, unsupported filter operator "
                     "(name supports only CONTAIN; objective only IN), or a malformed parameter.")

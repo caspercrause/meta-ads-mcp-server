@@ -61,6 +61,22 @@ ENTITIES = {
             'lifetime_budget': '80000', 'end_time': FUT,
             'start_time': '2026-10-01T00:00:00+0200',
             'account_id': '42', 'campaign_id': '903'},
+    # ABO campaign holding the catalog (Dynamic Ads) ad sets below.
+    '905': {'id': '905', 'name': 'Catalog Camp', 'effective_status': 'ACTIVE',
+            'stop_time': FUT, 'account_id': '42'},
+    # Catalog ad set promoting a product set the token CANNOT read.
+    '914': {'id': '914', 'name': 'AS Catalog', 'effective_status': 'ACTIVE',
+            'lifetime_budget': '60000', 'end_time': FUT,
+            'start_time': '2026-10-01T00:00:00+0200',
+            'account_id': '42', 'campaign_id': '905',
+            'promoted_object': {'product_set_id': 'ps-missing',
+                                'custom_event_type': 'PURCHASE'}},
+    # Catalog ad set whose product set IS readable (entity exists below).
+    '915': {'id': '915', 'name': 'AS Catalog OK', 'effective_status': 'ACTIVE',
+            'daily_budget': '2500', 'end_time': FUT,
+            'account_id': '42', 'campaign_id': '905',
+            'promoted_object': {'product_set_id': 'ps-ok'}},
+    'ps-ok': {'id': 'ps-ok', 'name': 'Readable product set'},
 }
 
 
@@ -72,6 +88,7 @@ class FakeGraph:
         self.posts = []
         self.calls = []
         self.fail_post = None
+        self.fail_get = {}  # object id -> error raised once on its next GET
 
     def __call__(self, endpoint, params=None, method='GET', data=None):
         params = dict(params or {})
@@ -86,6 +103,8 @@ class FakeGraph:
             for k, v in (data or {}).items():
                 entity[k] = v
             return {'success': True}
+        if obj_id in self.fail_get:
+            raise self.fail_get.pop(obj_id)
         if obj_id.startswith('act_'):
             return dict(ACCOUNTS[obj_id.removeprefix('act_')])
         if obj_id.endswith('/adsets'):
@@ -635,6 +654,72 @@ def test_apply_verification_reads_back(fake):
     fake.posts.clear()
     out = text(apply(list(toks.values())))
     assert 'applied=1' in out and len(fake.posts) == 1
+
+# ------------------------------------------------------- catalog product sets
+
+def test_preview_warns_on_unreadable_product_set(fake):
+    """Meta revalidates promoted_object on every ad set update, so an
+    unreadable product set means apply will fail; preview must say so."""
+    out = preview({'entity_type': 'adset', 'entity_id': '914',
+                   'field': 'end_date', 'new_value': FUT2})
+    toks, rows = tokens_of(out)
+    assert toks.get('914:end_date')  # warning only - a token is still issued
+    warn = rows[0]['warnings'] or ''
+    assert 'product set ps-missing' in warn and 'Business Settings' in warn
+    # The note must shout before the operator burns a one-time code.
+    assert 'CAUTION: 1 ready row(s)' in out and 'FAIL at apply' in out
+    # The check depends on the expanded field list actually requesting
+    # promoted_object (the fake returns every field regardless).
+    gets = [p for ep, p, m in fake.calls if ep == '/914' and m == 'GET']
+    assert any('promoted_object' in p.get('fields', '') for p in gets)
+
+
+def test_preview_transient_product_set_error_stays_advisory(fake):
+    """A rate-limited probe must not claim a catalog-access problem."""
+    fake.fail_get['ps-missing'] = FacebookAPIError('too many calls', code=17)
+    out = preview({'entity_type': 'adset', 'entity_id': '914',
+                   'field': 'end_date', 'new_value': FUT2})
+    _, rows = tokens_of(out)
+    warn = rows[0]['warnings'] or ''
+    assert 'could not check product set ps-missing' in warn
+    assert 'Business Settings' not in warn and 'CAUTION' not in out
+
+
+def test_preview_product_set_check_cached_per_batch(fake):
+    out = preview(
+        {'entity_type': 'adset', 'entity_id': '914',
+         'field': 'end_date', 'new_value': FUT2},
+        {'entity_type': 'adset', 'entity_id': '914',
+         'field': 'lifetime_budget', 'new_value': 700})
+    _, rows = tokens_of(out)
+    assert all('product set ps-missing' in (r['warnings'] or '') for r in rows)
+    assert len([c for c in fake.calls if c[0] == '/ps-missing']) == 1
+
+
+def test_preview_quiet_when_product_set_readable(fake):
+    out = preview({'entity_type': 'adset', 'entity_id': '915',
+                   'field': 'end_date', 'new_value': FUT2})
+    _, rows = tokens_of(out)
+    assert 'product set' not in (rows[0]['warnings'] or '')
+    assert 'CAUTION' not in out
+
+
+def test_preview_skips_product_set_lookup_without_promoted_object(fake):
+    preview({'entity_type': 'adset', 'entity_id': '911',
+             'field': 'daily_budget', 'new_value': 30})
+    assert all(not c[0].lstrip('/').startswith('ps-') for c in fake.calls)
+
+
+def test_apply_product_set_error_maps_to_catalog_guidance(fake):
+    toks, _ = tokens_of(preview({'entity_type': 'adset', 'entity_id': '914',
+                                 'field': 'end_date', 'new_value': FUT2}))
+    fake.fail_post = FacebookAPIError(
+        'Invalid parameter - Your product set is invalid: Your product set '
+        'cannot be loaded.', code=100)
+    out = text(apply(list(toks.values())))
+    assert 'error=1' in out
+    assert 'catalog' in out and 'Business Settings' in out
+    assert 'filter operator' not in out
 
 # ---------------------------------------------------------------- audit logs
 

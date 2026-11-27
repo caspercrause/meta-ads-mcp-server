@@ -126,10 +126,11 @@ _CAMPAIGN_FIELDS = ['id', 'name', 'effective_status', 'daily_budget',
 _ADSET_FIELDS = ['id', 'name', 'effective_status', 'daily_budget',
                  'lifetime_budget', 'end_time', 'start_time', 'account_id',
                  'campaign_id']
-# The nested campaign expansion is needed only by preview's CBO redirect
-# check; apply's re-reads stay lean so a parent the token cannot expand
-# can never fail an otherwise applicable write.
-_ADSET_FIELDS_EXPANDED = _ADSET_FIELDS + ['campaign{id,daily_budget,lifetime_budget}']
+# The nested campaign expansion and promoted_object are needed only by
+# preview's CBO redirect and catalog checks; apply's re-reads stay lean so a
+# field the token cannot expand can never fail an otherwise applicable write.
+_ADSET_FIELDS_EXPANDED = _ADSET_FIELDS + ['campaign{id,daily_budget,lifetime_budget}',
+                                          'promoted_object']
 
 _DEAD_STATUSES = {'ARCHIVED', 'DELETED'}
 
@@ -283,6 +284,47 @@ def _account_info(client: FacebookAdsClient, account_id: str,
     if key not in cache:
         cache[key] = client.get_object(f"act_{key}", ['currency', 'timezone_name'])
     return cache[key]
+
+
+def _check_product_set(client: FacebookAdsClient, entity: Dict[str, Any],
+                       cache: Dict[str, Optional[str]],
+                       warnings: List[str]) -> None:
+    """Warn when the token cannot read the ad set's catalog product set.
+
+    Meta revalidates promoted_object on EVERY ad set update (an
+    end_time-only POST fails with 'product set invalid' when the system
+    user lacks catalog access), so without this check the failure only
+    surfaces at apply time and burns the operator's code. VERIFIED LIVE
+    2026-11-27: this exact GET fails (code 100 subcode 33) while the
+    catalog is unassigned and flips to success the moment the catalog
+    asset is granted to the write system user, with no other change.
+    Transient failures (rate limit, network) warn WITHOUT the access
+    guidance so the operator is never sent to Business Settings for a
+    problem that is not there.
+    """
+    ps_id = str((entity.get('promoted_object') or {}).get('product_set_id') or '')
+    if not ps_id:
+        return
+    if ps_id not in cache:
+        try:
+            client.get_object(ps_id, ['id'])
+            cache[ps_id] = None
+        except FacebookAPIError as e:
+            if e.code is None or e.code in (4, 17, 613, 80004):
+                cache[ps_id] = (f"could not check product set {ps_id} "
+                                f"(transient error {e.code}); re-preview to recheck")
+            else:
+                cache[ps_id] = (
+                    f"catalog: promotes product set {ps_id}, which the write "
+                    f"token cannot read (error {e.code}); Meta revalidates it "
+                    "on every update, so applying will fail until the write "
+                    "system user is granted access to the catalog in Business "
+                    "Settings > Users > System users > Add assets > Catalogs")
+        except Exception as e:
+            cache[ps_id] = (f"could not check product set {ps_id} "
+                            f"({type(e).__name__}); re-preview to recheck")
+    if cache[ps_id]:
+        warnings.append(cache[ps_id])
 
 
 def _preview_budget(change: Change, entity: Dict[str, Any], currency: str,
@@ -499,8 +541,10 @@ def meta_ads_preview_changes(
 
         client = _get_client()
         accounts: Dict[str, Dict[str, Any]] = {}
+        product_sets: Dict[str, Optional[str]] = {}
         rows: List[Dict[str, Any]] = []
         counts = {'ready': 0, 'blocked': 0, 'no_change': 0}
+        catalog_warned = 0  # ready rows whose apply is expected to fail
         # Without a configured password nothing can ever be applied, and
         # configuring it later changes the signing key (invalidating any
         # token minted now), so the preview degrades to a dry run.
@@ -531,6 +575,8 @@ def meta_ads_preview_changes(
                 else:
                     if status and status != 'ACTIVE':
                         warnings.append(f"entity is {status}")
+                    if change.entity_type == 'adset':
+                        _check_product_set(client, entity, product_sets, warnings)
                     if change.field == 'end_date':
                         payload_core = _preview_end_date(
                             change, entity, currency, account.get('timezone_name'),
@@ -551,6 +597,8 @@ def meta_ads_preview_changes(
                                **payload_core}
                     row['change_token'] = _make_token(payload)
                 counts['ready'] += 1
+                if any(w.startswith('catalog:') for w in warnings):
+                    catalog_warned += 1
             elif str(row['result'] or '').startswith('no_change'):
                 counts['no_change'] += 1
             else:
@@ -569,6 +617,11 @@ def meta_ads_preview_changes(
                    if _totp_secrets() else "the write password typed by the human")
             note = ("apply: show this diff to the human, then call "
                     f"meta_ads_apply_changes with the change_token values and {ask}")
+            if catalog_warned:
+                note += (f". CAUTION: {catalog_warned} ready row(s) carry a "
+                         "catalog warning and are expected to FAIL at apply; "
+                         "fix catalog access first so the one-time code is "
+                         "not burned on a doomed batch")
         else:
             note = None
         logger.info("preview n=%d ready=%d blocked=%d no_change=%d accounts=%s",
