@@ -159,7 +159,7 @@ class FakeAPI:
         self.fail = None
         self.overrides = {}  # endpoint suffix -> payload or callable(params)
 
-    def __call__(self, endpoint, params=None):
+    def __call__(self, endpoint, params=None, **_kwargs):
         params = dict(params or {})
         self.calls.append((endpoint, params))
         if self.fail:
@@ -291,6 +291,88 @@ def test_campaigns_json_mode(fake):
     assert data['count'] == 2
     assert data['campaigns'][0]['daily_budget'] == 500
     assert 'lifetime_budget' not in data['campaigns'][0]  # nulls stripped
+
+
+# ------------------------------------------- creative enhancements (read side)
+
+ADS_WITH_ENHANCEMENTS = {
+    'data': [
+        {'id': '301', 'name': 'Ad One', 'campaign_id': '101', 'adset_id': '201',
+         'effective_status': 'ACTIVE', 'preview_shareable_link': 'https://fb.me/abc',
+         'creative': {'id': '401', 'degrees_of_freedom_spec': {
+             'creative_features_spec': {
+                 'inline_comment': {'enroll_status': 'OPT_IN'},
+                 'video_uncrop': {'enroll_status': 'OPT_IN'},
+                 'enhance_cta': {'enroll_status': 'OPT_OUT'},
+                 'image_touchups': {'enroll_status': 'OPT_OUT'}}}}},
+        # UI-created ad whose creative carries no spec at all.
+        {'id': '302', 'name': 'Ad Two', 'campaign_id': '101', 'adset_id': '201',
+         'effective_status': 'ACTIVE', 'creative': {'id': '402'}},
+    ],
+}
+
+
+def _csv_rows(out, header_prefix='id,'):
+    import csv as csv_mod
+    import io
+    lines = out.splitlines()
+    start = next(i for i, l in enumerate(lines) if l.startswith(header_prefix))
+    return list(csv_mod.DictReader(io.StringIO('\n'.join(lines[start:]))))
+
+
+def test_ads_include_enhancements_columns(fake):
+    fake.overrides['/ads'] = ADS_WITH_ENHANCEMENTS
+    out = text(call('meta_ads_list_ads', account_id='1', include_enhancements=True))
+    assert 'degrees_of_freedom_spec' in fake.last_params('/ads')['fields']
+    rows = _csv_rows(out)
+    r301 = next(r for r in rows if r['id'] == '301')
+    assert r301['enhancements_on'] == 'inline_comment ¦ video_uncrop'
+    assert r301['enhancements_off'] == '2'
+    r302 = next(r for r in rows if r['id'] == '302')
+    assert r302['enhancements_on'] == 'UNSET(defaults apply)'
+    assert 'defaults (often ON)' in out  # the semantics note is printed once
+
+
+def test_ads_enhancements_not_fetched_by_default(fake):
+    out = text(call('meta_ads_list_ads', account_id='1'))
+    assert 'degrees_of_freedom_spec' not in fake.last_params('/ads')['fields']
+    assert 'enhancements' not in out
+
+
+def test_get_creatives_enhancement_rows(fake):
+    fake.overrides['/401'] = {
+        'id': '401', 'body': 'Primary text here',
+        'degrees_of_freedom_spec': {'creative_features_spec': {
+            'inline_comment': {'enroll_status': 'OPT_IN'},
+            'enhance_cta': {'enroll_status': 'OPT_OUT'},
+            'image_touchups': {'enroll_status': 'OPT_OUT'}}}}
+    out = text(call('meta_ads_get_creatives', creative_ids=['401']))
+    assert 'degrees_of_freedom_spec' in fake.last_params('/401')['fields']
+    rows = _csv_rows(out, header_prefix='creative_id,')
+    by_element = {r['element']: r['text'] for r in rows}
+    assert by_element['enhancements_on'] == 'inline_comment'
+    assert by_element['enhancements_off'] == 'enhance_cta ¦ image_touchups'
+
+
+def test_get_creatives_unset_spec_is_honest(fake):
+    """A creative without a spec must say UNSET (Meta defaults apply),
+    never read as 'everything off'."""
+    out = text(call('meta_ads_get_creatives', creative_ids=['402']))
+    rows = _csv_rows(out, header_prefix='creative_id,')
+    by_element = {r['element']: r['text'] for r in rows}
+    assert by_element['enhancements'] == 'UNSET(no spec; Meta defaults apply)'
+    assert 'enhancements_on' not in by_element
+
+
+def test_get_creatives_json_includes_raw_spec(fake):
+    fake.overrides['/401'] = {
+        'id': '401',
+        'degrees_of_freedom_spec': {'creative_features_spec': {
+            'inline_comment': {'enroll_status': 'OPT_IN'}}}}
+    data = json.loads(text(call('meta_ads_get_creatives',
+                                creative_ids=['401'], format='json')))
+    spec = data['401']['degrees_of_freedom_spec']['creative_features_spec']
+    assert spec['inline_comment']['enroll_status'] == 'OPT_IN'
 
 
 # ---------------------------------------------------------------- adsets / ads

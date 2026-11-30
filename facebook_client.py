@@ -151,17 +151,19 @@ class FacebookAdsClient:
         params: Optional[Dict[str, Any]] = None,
         method: str = 'GET',
         data: Optional[Dict[str, Any]] = None,
+        retries: bool = True,
     ) -> Dict[str, Any]:
         """
         Make an authenticated request with retry on transient failures.
 
         Retries on network errors, HTTP 429, HTTP 5xx, and Meta's transient
         error codes (RETRYABLE_CODES), waiting RETRY_WAITS seconds between
-        attempts. Non-transient API errors raise immediately. POST is used
-        only by the write server, which sends absolute values (a budget
-        amount, an end time), so a retried POST after a timeout re-applies
-        the same state and stays idempotent. For POST the access token is
-        placed in the form body, not the URL.
+        attempts. Non-transient API errors raise immediately. Write-server
+        POSTs send absolute values (a budget amount, an end time), so a
+        retried POST after a timeout re-applies the same state and stays
+        idempotent; callers whose POST is NOT idempotent (creative creation)
+        pass retries=False and get a single attempt. For POST the access
+        token is placed in the form body, not the URL.
 
         Args:
             endpoint: API endpoint path (e.g., "/me/adaccounts")
@@ -185,7 +187,8 @@ class FacebookAdsClient:
             request_params['access_token'] = self._access_token
 
         last_error: Optional[FacebookAPIError] = None
-        for attempt in range(len(RETRY_WAITS) + 1):
+        attempts = (len(RETRY_WAITS) + 1) if retries else 1
+        for attempt in range(attempts):
             if attempt:
                 time.sleep(RETRY_WAITS[attempt - 1])
             try:
@@ -392,6 +395,7 @@ class FacebookAdsClient:
         adset_id: Optional[str] = None,
         effective_status: Optional[List[str]] = None,
         include_copy: bool = False,
+        include_enhancements: bool = False,
         name_contains: Optional[str] = None,
         created_after: Optional[str] = None,
         created_before: Optional[str] = None,
@@ -403,9 +407,16 @@ class FacebookAdsClient:
         Retrieve all ads for an ad account, campaign, or ad set.
 
         include_copy adds the creative's title and body to the request;
-        by default only the creative id is fetched to keep responses lean.
+        include_enhancements adds the creative's degrees_of_freedom_spec
+        (Advantage+ creative enhancement enrollment). By default only the
+        creative id is fetched to keep responses lean.
         """
-        creative_sub = 'creative{id,title,body}' if include_copy else 'creative{id}'
+        creative_fields = ['id']
+        if include_copy:
+            creative_fields += ['title', 'body']
+        if include_enhancements:
+            creative_fields.append('degrees_of_freedom_spec')
+        creative_sub = 'creative{' + ','.join(creative_fields) + '}'
         params: Dict[str, Any] = {
             'fields': (
                 f'id,name,campaign_id,adset_id,effective_status,{creative_sub},'
@@ -444,7 +455,8 @@ class FacebookAdsClient:
         deprecated"). An invalid id still fails the whole call, matching
         the old batch behaviour.
         """
-        fields = 'body,title,object_story_spec,asset_feed_spec,image_url'
+        fields = ('body,title,object_story_spec,asset_feed_spec,image_url,'
+                  'degrees_of_freedom_spec')
         return {cid: self._make_request(f"/{cid}", params={'fields': fields})
                 for cid in creative_ids}
 
@@ -608,6 +620,22 @@ class FacebookAdsClient:
     def get_object(self, object_id: str, fields: Sequence[str]) -> Dict[str, Any]:
         """Retrieve one Graph object (campaign, ad set, ad account) by id."""
         return self._make_request(f"/{object_id}", params={'fields': ','.join(fields)})
+
+    def create_ad_creative(self, account_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        POST a new ad creative into the account's creative library.
+
+        Used by the write server's enhancement opt-out: Meta creatives are
+        immutable, so changing degrees_of_freedom_spec means creating a copy
+        and switching the ad to it. Nested specs must arrive JSON-encoded.
+        Creation is NOT idempotent, so transient failures are never retried
+        (a timeout whose first attempt succeeded would duplicate the
+        creative); Meta's dedup of identical creatives is a backstop, not a
+        guarantee.
+        """
+        account_id = self._normalize_account_id(account_id)
+        return self._make_request(f"/{account_id}/adcreatives", method='POST',
+                                  data=data, retries=False)
 
     def update_object(self, object_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """

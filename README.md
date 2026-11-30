@@ -3,7 +3,7 @@
 Two Model Context Protocol (MCP) servers for the Meta (Facebook) Marketing API, engineered for low token usage and unambiguous tool selection:
 
 - **Read server** (`server.py`) - strictly read-only reporting and diagnostics. This is the server most users connect.
-- **Write server** (`write_server.py`) - a separately deployed server whose only capability is changing existing campaign or ad set budgets and end dates, behind a preview step, signed change tokens, and a write password known only to human operators. See [Write server](#write-server) below.
+- **Write server** (`write_server.py`) - a separately deployed server whose only capabilities are changing existing campaign or ad set budgets and end dates, and turning Advantage+ creative enhancement features OFF on ads, behind a preview step, signed change tokens, and an approval code known only to human operators. See [Write server](#write-server) below.
 
 ## Design Principles
 
@@ -22,8 +22,8 @@ Two Model Context Protocol (MCP) servers for the Meta (Facebook) Marketing API, 
 | `meta_ads_list_accounts` | Discover ad accounts (the entry point) |
 | `meta_ads_list_campaigns` | List campaigns with server-side filters |
 | `meta_ads_list_adsets` | List ad sets; promoted_object flattened into pixel columns |
-| `meta_ads_list_ads` | List ads with creative ids and public preview links |
-| `meta_ads_get_creatives` | Batch-fetch ad copy for up to 50 creatives in one call |
+| `meta_ads_list_ads` | List ads with creative ids, public preview links, and (opt-in) Advantage+ creative enhancement status |
+| `meta_ads_get_creatives` | Batch-fetch ad copy and enhancement ON/OFF feature lists for up to 50 creatives |
 | `meta_ads_get_insights` | Performance reporting at any level (the single reporting tool) |
 | `meta_ads_list_pixels` | List pixels with freshness signals |
 | `meta_ads_get_pixel_stats` | Pixel event volume by dimension, rolled up to day by default |
@@ -173,7 +173,7 @@ Caveats:
 
 ## Write server
 
-`write_server.py` is a second, independently deployed MCP server. Its scope is deliberately tiny: change an **existing** daily budget, lifetime budget, or end date on a campaign or ad set. It never creates entities, never changes statuses, never switches an entity between daily and lifetime budgeting, and never adds a budget where none exists.
+`write_server.py` is a second, independently deployed MCP server. Its scope is deliberately tiny: change an **existing** daily budget, lifetime budget, or end date on a campaign or ad set, or turn Advantage+ creative enhancement features **off** on an ad. It never changes statuses, never switches an entity between daily and lifetime budgeting, never adds a budget where none exists, and never turns an enhancement feature on.
 
 Every change is a two-step, human-in-the-loop flow:
 
@@ -188,6 +188,21 @@ Guardrails on top of the flow:
 - Budget changes on the wrong entity are blocked with a pointer to the right one: ad sets under a campaign-budget (CBO) campaign redirect to the campaign, and campaigns whose budgets sit on their ad sets (ABO) redirect to the ad sets.
 - End dates are entered as `YYYY-MM-DD` (or `YYYY-MM-DD HH:MM`) in the account timezone and sent as ISO 8601 with an explicit UTC offset. Past dates are refused, lifetime-budget re-pacing is warned about, and changing a campaign's `stop_time` warns when its ad sets carry their own `end_time` values.
 - Batches are capped at 50 changes so every batch stays reviewable, and apply rows are independent: one failure never blocks the rest.
+
+### Advantage+ creative enhancement opt-outs
+
+The ad-level `enhancements_off` change turns Meta's AI enhancement features (automatic text improvements, visual touch-ups, relevant comments, and the rest) OFF on an ad - the boxes Ads Manager ticks by default on every new ad. `new_value` is a list of feature keys (as shown by the read server's `include_enhancements` / `meta_ads_get_creatives` output) or `ALL_ON`, meaning every feature currently opted in on that creative.
+
+Meta ad creatives are immutable, so there is no in-place toggle: applying creates an exact copy of the creative with the chosen features set to `OPT_OUT` and switches the ad to the copy - the same thing Ads Manager does under the hood when a box is unticked. The server protects the rest of the ad with layered checks:
+
+- Only the opt-OUT direction exists; this tool can never enable an AI feature.
+- The change token is bound to the creative id **and** a hash of its current enhancement spec; if either changed since the preview, the row is refused as stale.
+- The copy carries the creative's authored content verbatim (`object_story_spec`, `asset_feed_spec`, `url_tags`, or the explicit `object_story_id` for existing-post ads). After creation the copy is read back and diffed field-by-field against the original; on any difference beyond the enhancement spec, the copy is discarded and the ad is left untouched (`copy_mismatch`).
+- After the swap, a verification read confirms the ad actually points at the copy (`verify_failed` otherwise - Meta sometimes answers success while changing nothing).
+- Catalog / dynamic template creatives are refused (change those in Ads Manager), as are creative shapes the copier does not fully understand.
+- The preview warns that Meta typically re-reviews the ad after a creative swap and treats it as a significant edit, which can reset the ad set's learning phase - plan the change accordingly on live ads.
+
+The legacy `standard_enhancements` bundle cannot be written since API v22. When it is still `OPT_IN` on an old creative, targeting it (or using `ALL_ON`) expands it into explicit opt-outs of its sub-features; a partial opt-out that would silently drop the bundle is refused instead.
 
 ### Operator enrollment
 

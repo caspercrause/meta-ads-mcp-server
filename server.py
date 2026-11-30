@@ -33,7 +33,13 @@ account currency; budget columns are converted from cents. Pagination is interna
 are complete unless a 'truncated:' line says otherwise.
 Routing: every performance / results / spend question is answered by meta_ads_get_insights
 with the matching level ('campaign', 'adset', 'ad'); the list_* tools return settings only
-and contain no performance data."""
+and contain no performance data.
+Advantage+ creative enhancements live on the ad's CREATIVE: meta_ads_list_ads with
+include_enhancements=true summarizes them per ad; meta_ads_get_creatives lists the full
+ON/OFF feature names. A feature not listed either way is unset and follows Meta's
+defaults (often ON); 'UNSET' means the creative carries no spec at all. Campaign/ad-set
+Advantage+ (audience, placements) is read via meta_ads_list_adsets extra_fields
+(e.g. 'targeting')."""
 
 mcp = FastMCP("meta_ads_mcp", instructions=INSTRUCTIONS, include_fastmcp_meta=False)
 
@@ -365,6 +371,7 @@ def meta_ads_list_ads(
     created_before: Optional[str] = None,
     updated_after: Optional[str] = None,
     include_copy: bool = False,
+    include_enhancements: bool = False,
     extra_filters: Optional[List[dict]] = None,
     format: Format = "compact",
 ) -> str:
@@ -386,12 +393,15 @@ def meta_ads_list_ads(
         name_contains: CASE-SENSITIVE substring match on name.
         created_after / created_before / updated_after: YYYY-MM-DD bounds.
         include_copy: Also return the creative's title and body columns.
+        include_enhancements: Also return the Advantage+ creative enhancement
+            columns (semantics in the server instructions and output note).
         extra_filters: Raw Meta {field, operator, value} triples AND'd in.
         format: 'compact' (CSV, default) or 'json'.
 
     Returns:
         Rows with id, name, campaign_id, adset_id, status, creative_id,
-        preview_link, created, updated (+ title, body when include_copy).
+        preview_link, created, updated (+ title, body when include_copy;
+        + enhancement columns when include_enhancements).
     """
     try:
         response = _get_client().get_ads(
@@ -400,6 +410,7 @@ def meta_ads_list_ads(
             adset_id=adset_id,
             effective_status=_statuses(status),
             include_copy=include_copy,
+            include_enhancements=include_enhancements,
             name_contains=name_contains,
             created_after=created_after,
             created_before=created_before,
@@ -423,15 +434,47 @@ def meta_ads_list_ads(
             if include_copy:
                 row["title"] = cr.get("title")
                 row["body"] = cr.get("body")
+            if include_enhancements:
+                on, off = _enhancement_lists(cr)
+                if on is None:
+                    row["enhancements_on"] = "UNSET(defaults apply)"
+                else:
+                    row["enhancements_on"] = SEP.join(on) if on else "(none)"
+                    row["enhancements_off"] = len(off)
             rows.append(row)
         rows, truncated = _truncate(rows, MAX_LIST_ROWS,
                                     "narrow with campaign_id, adset_id, status or name_contains")
+        note = _pages_note(response)
+        if include_enhancements and rows:
+            note = f"{note}\n{ENHANCEMENTS_NOTE}" if note else ENHANCEMENTS_NOTE
         return _render_rows("ads", rows, format,
-                            note=_pages_note(response), truncated=truncated)
+                            note=note, truncated=truncated)
     except ToolError:
         raise
     except Exception as e:
         raise ToolError(_error_message(e)) from e
+
+
+def _enhancement_lists(creative: Dict[str, Any]) -> Tuple[Optional[List[str]], Optional[List[str]]]:
+    """(explicit OPT_IN keys, explicit OPT_OUT keys) or (None, None) when the
+    creative carries no degrees_of_freedom_spec at all (Meta defaults apply)."""
+    dof = creative.get("degrees_of_freedom_spec")
+    if not dof:
+        return None, None
+    feats = dof.get("creative_features_spec") or {}
+    on = sorted(k for k, v in feats.items()
+                if isinstance(v, dict) and v.get("enroll_status") == "OPT_IN")
+    off = sorted(k for k, v in feats.items()
+                 if isinstance(v, dict) and v.get("enroll_status") == "OPT_OUT")
+    return on, off
+
+
+ENHANCEMENTS_NOTE = (
+    "note: enhancements_on = features explicitly OPT_IN on the ad's creative "
+    "(the Advantage+ AI enhancements); enhancements_off counts explicit OPT_OUTs. "
+    "A feature not set either way follows Meta's defaults (often ON). "
+    "UNSET = the creative has no spec at all; Ads Manager is then authoritative. "
+    "Full feature names per creative: meta_ads_get_creatives.")
 
 
 def _creative_rows(cid: str, c: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -463,6 +506,12 @@ def _creative_rows(cid: str, c: Dict[str, Any]) -> List[Dict[str, Any]]:
         add(f"afs_description{i}", d.get("text"))
     if afs.get("call_to_action_types"):
         add("afs_cta", SEP.join(afs["call_to_action_types"]))
+    on, off = _enhancement_lists(c)
+    if on is None:
+        add("enhancements", "UNSET(no spec; Meta defaults apply)")
+    else:
+        add("enhancements_on", SEP.join(on) if on else "(none)")
+        add("enhancements_off", SEP.join(off) if off else "(none)")
     return rows
 
 
@@ -472,14 +521,16 @@ def meta_ads_get_creatives(
     creative_ids: IdList,
     format: Format = "compact",
 ) -> str:
-    """Fetch ad copy for up to 50 creatives in one call.
+    """Fetch ad copy and enhancement settings for up to 50 creatives in one call.
 
-    Compact output is one row per text element (body, title, description,
-    cta, link, per-slide carousel headlines, dynamic-creative variants).
-    json returns the raw specs (object_story_spec, asset_feed_spec,
-    image_url) for structural inspection. Carousel slides reference images
-    by image_hash; to see the rendered ad use the preview_link from
-    meta_ads_list_ads instead.
+    Compact output is one row per element (body, title, description, cta,
+    link, per-slide carousel headlines, dynamic-creative variants, plus
+    enhancements_on / enhancements_off listing the Advantage+ creative
+    feature names explicitly OPT_IN / OPT_OUT; unlisted features follow
+    Meta's defaults). json returns the raw specs (object_story_spec,
+    asset_feed_spec, degrees_of_freedom_spec, image_url). Carousel slides
+    reference images by image_hash; to see the rendered ad use the
+    preview_link from meta_ads_list_ads instead.
 
     Args:
         creative_ids: creative_id values from meta_ads_list_ads (max 50).

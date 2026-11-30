@@ -37,6 +37,23 @@ def _error_message(e: Exception) -> str:
             return (f"Meta rate limit (code {code}) persisted after retries: {e.message} "
                     "Wait a few minutes before retrying.")
         if code == 100:
+            if 'development mode' in (e.message or '').lower():
+                return (f"Meta rejected the request (code 100): {e.message} "
+                        "Creating ad creatives requires the Meta app to be in "
+                        "Live mode: switch it at developers.facebook.com (App "
+                        "Mode toggle, Development -> Live; a privacy policy URL "
+                        "under Settings > Basic is usually the only prerequisite).")
+            if e.subcode == 1815573:
+                return (f"Meta rejected the request (code 100): {e.message} "
+                        "Ad creatives are immutable beyond name/status: to change "
+                        "enhancement settings, create a copy of the creative with "
+                        "the new degrees_of_freedom_spec and switch the ad to it "
+                        "(the write server's enhancements_off flow does exactly this).")
+            if e.subcode == 3858504 or 'standard enhancements' in (e.message or '').lower():
+                return (f"Meta rejected the request (code 100): {e.message} "
+                        "The legacy standard_enhancements bundle cannot be written "
+                        "since API v22.0; opt in/out of the individual "
+                        "creative_features_spec features instead.")
             if 'product set' in (e.message or '').lower():
                 return (f"Meta rejected the request (code 100): {e.message} "
                         "Meta revalidates an ad set's promoted catalog product set "
@@ -45,10 +62,22 @@ def _error_message(e: Exception) -> str:
                         "access to the catalog (grant it in Business Settings > "
                         "Users > System users > Add assets > Catalogs); a deleted "
                         "or inaccessible product set fails the same way.")
+            if 'missing permissions' in (e.message or '').lower():
+                return (f"Meta rejected the request (code 100): {e.message} "
+                        "If this id IS visible on the read server, this token's "
+                        "system user lacks access to the ad account (grant it in "
+                        "Business Settings > Users > System users > Add assets > "
+                        "Ad accounts).")
             return (f"Meta rejected the request (code 100): {e.message} "
                     "Common causes: invalid field name, unsupported filter operator "
                     "(name supports only CONTAIN; objective only IN), or a malformed parameter.")
         if code in (10, 200, 294):
+            if 'page permission' in (e.message or '').lower():
+                return (f"Permission denied (code {code}): {e.message} "
+                        "Creating a creative posts under the ad's Facebook "
+                        "Page, so the write system user needs a role on that "
+                        "Page (Business Settings > Users > System users > "
+                        "Add assets > Pages, Advertiser role or higher).")
             return (f"Permission denied (code {code}): {e.message} "
                     "The token lacks a required permission (ads_read for reads, "
                     "ads_management for budget/end-date writes, "

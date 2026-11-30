@@ -7,6 +7,7 @@ optimistic locking (stale rows), and post-write verification.
 """
 import asyncio
 import copy
+import json
 import logging
 import os
 import re
@@ -77,6 +78,67 @@ ENTITIES = {
             'account_id': '42', 'campaign_id': '905',
             'promoted_object': {'product_set_id': 'ps-ok'}},
     'ps-ok': {'id': 'ps-ok', 'name': 'Readable product set'},
+    # ---------------- enhancement opt-out fixtures (ads + creatives) ----
+    # Flexible creative: several features ON including the legacy bundle.
+    'cr-afs': {
+        'id': 'cr-afs', 'name': 'AFS creative', 'account_id': '42',
+        'object_story_spec': {'page_id': 'p1', 'instagram_user_id': 'ig1'},
+        'asset_feed_spec': {
+            'bodies': [{'text': 'b', 'adlabels': [{'id': 'L1', 'name': 'lab'}]}],
+            'videos': [{'video_id': 'v1', 'thumbnail_url': 'https://t/1'}]},
+        'url_tags': 'utm_source=Meta',
+        'degrees_of_freedom_spec': {'creative_features_spec': {
+            'inline_comment': {'enroll_status': 'OPT_IN'},
+            'standard_enhancements': {'enroll_status': 'OPT_IN'},
+            'video_uncrop': {'enroll_status': 'OPT_IN'},
+            'enhance_cta': {'enroll_status': 'OPT_OUT'},
+            'product_extensions': {
+                'enroll_status': 'OPT_OUT',
+                'customizations': {'pe_carousel': {'enroll_status': 'OPT_OUT'}}}}}},
+    '801': {'id': '801', 'name': 'Ad AFS', 'effective_status': 'ACTIVE',
+            'account_id': '42', 'adset_id': '911', 'campaign_id': '903',
+            'creative_id': 'cr-afs'},
+    # UI-created creative with NO spec at all (Meta defaults apply).
+    'cr-plain': {
+        'id': 'cr-plain', 'name': 'Plain creative', 'account_id': '42',
+        'object_story_spec': {'page_id': 'p1',
+                              'link_data': {'message': 'hi', 'link': 'https://x'}}},
+    '802': {'id': '802', 'name': 'Ad Plain', 'effective_status': 'ACTIVE',
+            'account_id': '42', 'adset_id': '911', 'campaign_id': '903',
+            'creative_id': 'cr-plain'},
+    # Catalog creative (refused).
+    'cr-cat': {
+        'id': 'cr-cat', 'name': 'Catalog creative', 'account_id': '42',
+        'object_story_spec': {'page_id': 'p1'}, 'product_set_id': 'ps-ok',
+        'degrees_of_freedom_spec': {'creative_features_spec': {
+            'standard_enhancements_catalog': {'enroll_status': 'OPT_IN'}}}},
+    '803': {'id': '803', 'name': 'Ad Catalog', 'effective_status': 'ACTIVE',
+            'account_id': '42', 'adset_id': '915', 'campaign_id': '905',
+            'creative_id': 'cr-cat'},
+    # Creative with the legacy bundle explicitly OPT_OUT (hand-unticked
+    # pre-v22) and empty-string url_tags; one feature still ON.
+    'cr-legoff': {
+        'id': 'cr-legoff', 'name': 'Legacy off creative', 'account_id': '42',
+        'object_story_spec': {'page_id': 'p1',
+                              'link_data': {'message': 'm', 'link': 'https://x'}},
+        'url_tags': '',
+        'degrees_of_freedom_spec': {'creative_features_spec': {
+            'standard_enhancements': {'enroll_status': 'OPT_OUT'},
+            'image_animation': {'enroll_status': 'OPT_IN'},
+            'video_auto_crop': {'enroll_status': 'OPT_OUT'}}}},
+    '805': {'id': '805', 'name': 'Ad LegacyOff', 'effective_status': 'ACTIVE',
+            'account_id': '42', 'adset_id': '911', 'campaign_id': '903',
+            'creative_id': 'cr-legoff'},
+    # Existing-post creative (explicit object_story_id), no legacy bundle.
+    'cr-post': {
+        'id': 'cr-post', 'name': 'Post creative', 'account_id': '42',
+        'object_story_id': 'p1_777', 'url_tags': 'utm_source=Meta',
+        'degrees_of_freedom_spec': {'creative_features_spec': {
+            'image_animation': {'enroll_status': 'OPT_IN'},
+            'enhance_cta': {'enroll_status': 'OPT_OUT'}}}},
+    '804': {'id': '804', 'name': 'Ad Post', 'effective_status': 'ACTIVE',
+            'account_id': '42', 'adset_id': '911', 'campaign_id': '903',
+            'creative_id': 'cr-post'},
 }
 
 
@@ -89,8 +151,14 @@ class FakeGraph:
         self.calls = []
         self.fail_post = None
         self.fail_get = {}  # object id -> error raised once on its next GET
+        self.created_counter = 0
+        self.assigned_pages = ['p1']   # pages the write system user can list
+        self.strip_on_create = set()   # feature keys Meta "drops" on create
+        self.flip_on_create = set()    # feature keys Meta flips to OPT_IN on create
+        self.corrupt_create = False    # created copy comes back with wrong content
+        self.ignore_ad_repoint = False  # POST succeeds but the ad keeps its creative
 
-    def __call__(self, endpoint, params=None, method='GET', data=None):
+    def __call__(self, endpoint, params=None, method='GET', data=None, retries=True):
         params = dict(params or {})
         self.calls.append((endpoint, params, method))
         obj_id = endpoint.strip('/')
@@ -99,18 +167,49 @@ class FakeGraph:
                 err, self.fail_post = self.fail_post, None
                 raise err
             self.posts.append((obj_id, dict(data or {})))
+            if obj_id.endswith('/adcreatives'):
+                self.created_counter += 1
+                new_id = f'new{self.created_counter}'
+                creative = {'id': new_id, 'account_id': obj_id.split('/')[0].removeprefix('act_')}
+                for k, v in (data or {}).items():
+                    if k in ('object_story_spec', 'asset_feed_spec',
+                             'degrees_of_freedom_spec') and isinstance(v, str):
+                        v = json.loads(v)
+                    creative[k] = v
+                spec = creative.get('degrees_of_freedom_spec') or {}
+                feats = spec.get('creative_features_spec') or {}
+                for k in self.strip_on_create:
+                    feats.pop(k, None)
+                for k in self.flip_on_create:
+                    if k in feats:
+                        feats[k] = {'enroll_status': 'OPT_IN'}
+                if self.corrupt_create:
+                    if creative.get('object_story_id'):
+                        creative['object_story_id'] = 'CORRUPTED'
+                    else:
+                        creative['object_story_spec'] = {'page_id': 'CORRUPTED'}
+                self.entities[new_id] = creative
+                return {'id': new_id}
             entity = self.entities[obj_id]
+            if 'creative' in (data or {}) and 'creative_id' in entity:
+                # ad creative swap: {"creative": "{\"creative_id\": ...}"}
+                if not self.ignore_ad_repoint:
+                    entity['creative_id'] = json.loads(data['creative'])['creative_id']
+                return {'success': True}
             for k, v in (data or {}).items():
                 entity[k] = v
             return {'success': True}
         if obj_id in self.fail_get:
             raise self.fail_get.pop(obj_id)
+        if obj_id == 'me/assigned_pages':
+            return {'data': [{'id': p} for p in self.assigned_pages]}
         if obj_id.startswith('act_'):
             return dict(ACCOUNTS[obj_id.removeprefix('act_')])
         if obj_id.endswith('/adsets'):
             cid = obj_id.split('/')[0]
             return {'data': [copy.deepcopy(e) for e in self.entities.values()
-                             if e.get('campaign_id') == cid]}
+                             if e.get('campaign_id') == cid
+                             and 'creative_id' not in e]}  # ads are not ad sets
         if obj_id not in self.entities:
             raise FacebookAPIError('Unsupported get request', code=803)
         entity = copy.deepcopy(self.entities[obj_id])
@@ -120,6 +219,8 @@ class FakeGraph:
             entity['campaign'] = {k: parent[k] for k in
                                   ('id', 'daily_budget', 'lifetime_budget')
                                   if k in parent}
+        if 'creative{' in fields and entity.get('creative_id'):
+            entity['creative'] = copy.deepcopy(self.entities[entity['creative_id']])
         return entity
 
 
@@ -791,6 +892,398 @@ def test_totp_rejects_three_step_old_code(fake, totp):
     ancient = pyotp.TOTP(totp).at(time.time() - 90)  # three steps: too old
     res = apply(list(toks.values()), approval=ancient)
     assert res.is_error and 'invalid one-time code' in text(res)
+
+
+# ------------------------------------------- Advantage+ enhancement opt-outs
+
+def _created_creatives(fake):
+    return [(ep, data) for ep, data in fake.posts if ep.endswith('/adcreatives')]
+
+
+def test_preview_enh_all_on_expands_legacy_bundle(fake):
+    out = preview({'entity_type': 'ad', 'entity_id': '801',
+                   'field': 'enhancements_off', 'new_value': 'ALL_ON'})
+    toks, rows = tokens_of(out)
+    r = rows[0]
+    assert r['result'] == 'ready' and toks['801:enhancements_off']
+    assert 'inline_comment' in r['current'] and 'standard_enhancements' in r['current']
+    # The legacy bundle is never written; its sub-features are flipped instead.
+    assert 'standard_enhancements' not in r['proposed']
+    for sub in ('image_templates', 'image_touchups', 'text_optimizations',
+                'video_auto_crop'):
+        assert sub in r['proposed']
+    assert 'inline_comment' in r['proposed'] and 'video_uncrop' in r['proposed']
+    assert '"enroll_status":"OPT_OUT"' in r['api_value'].replace(' ', '')
+    assert 're-review' in r['warnings'] and 'learning' in r['warnings']
+    assert fake.posts == []  # preview never writes
+
+
+def test_preview_enh_explicit_keys_including_unset(fake):
+    """Naming a feature that is absent from the spec adds an explicit OPT_OUT
+    (absence means Meta defaults apply, which can be ON)."""
+    out = preview({'entity_type': 'ad', 'entity_id': '804',
+                   'field': 'enhancements_off',
+                   'new_value': ['image_animation', 'cv_transformation']})
+    _, rows = tokens_of(out)
+    r = rows[0]
+    assert r['result'] == 'ready'
+    assert 'image_animation' in r['proposed']
+    assert 'cv_transformation' in r['proposed']
+
+
+def test_preview_enh_legacy_on_but_not_targeted_blocked(fake):
+    """Partial opt-outs on a creative with the legacy bundle ON are refused:
+    the bundle cannot be carried onto a copy, so the swap would silently
+    change more than the operator asked for."""
+    out = preview({'entity_type': 'ad', 'entity_id': '801',
+                   'field': 'enhancements_off', 'new_value': ['video_uncrop']})
+    assert 'blocked=1' in out and 'standard_enhancements' in out
+    _, rows = tokens_of(out)
+    assert rows[0]['change_token'] == ''
+
+
+def test_preview_enh_already_off_no_change(fake):
+    out = preview({'entity_type': 'ad', 'entity_id': '804',
+                   'field': 'enhancements_off', 'new_value': ['enhance_cta']})
+    assert 'no_change=1' in out and 'ready=0' in out
+
+
+def test_preview_enh_unset_spec(fake):
+    """ALL_ON has nothing explicit to flip on a spec-less creative and is
+    blocked with guidance; an explicit list still works (adds OPT_OUTs)."""
+    out = preview({'entity_type': 'ad', 'entity_id': '802',
+                   'field': 'enhancements_off', 'new_value': 'ALL_ON'})
+    assert 'blocked=1' in out and 'no enhancement spec' in out
+    out = preview({'entity_type': 'ad', 'entity_id': '802',
+                   'field': 'enhancements_off',
+                   'new_value': ['inline_comment', 'enhance_cta']})
+    toks, rows = tokens_of(out)
+    assert rows[0]['result'] == 'ready'
+    assert rows[0]['current'] == '(spec unset)'
+    assert toks['802:enhancements_off']
+
+
+def test_preview_enh_catalog_creative_blocked(fake):
+    out = preview({'entity_type': 'ad', 'entity_id': '803',
+                   'field': 'enhancements_off', 'new_value': 'ALL_ON'})
+    assert 'blocked=1' in out and 'catalog' in out
+
+
+def test_preview_enh_field_entity_pairing(fake):
+    out = preview({'entity_type': 'ad', 'entity_id': '801',
+                   'field': 'daily_budget', 'new_value': 50})
+    assert 'blocked=1' in out and 'pairs only' in out
+    out = preview({'entity_type': 'adset', 'entity_id': '911',
+                   'field': 'enhancements_off', 'new_value': 'ALL_ON'})
+    assert 'blocked=1' in out and 'pairs only' in out
+    assert fake.posts == []
+
+
+def test_preview_enh_invalid_keys_blocked(fake):
+    out = preview({'entity_type': 'ad', 'entity_id': '804',
+                   'field': 'enhancements_off', 'new_value': ['Bad-Key!']})
+    assert 'blocked=1' in out and 'not valid feature keys' in out
+    out = preview({'entity_type': 'ad', 'entity_id': '804',
+                   'field': 'enhancements_off', 'new_value': 42})
+    assert 'blocked=1' in out
+
+
+def test_preview_enh_archived_ad_blocked(fake):
+    fake.entities['804']['effective_status'] = 'ARCHIVED'
+    out = preview({'entity_type': 'ad', 'entity_id': '804',
+                   'field': 'enhancements_off', 'new_value': 'ALL_ON'})
+    assert 'blocked=1' in out and 'ARCHIVED' in out
+
+
+def test_apply_enh_post_creative_happy_path(fake):
+    """object_story_id creatives: the copy references the SAME post, carries
+    url_tags, drops nothing else, and the ad is switched and verified."""
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '804',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    out = text(apply(list(toks.values())))
+    assert 'applied=1' in out
+    (ep, data), = _created_creatives(fake)
+    assert ep == 'act_42/adcreatives'
+    assert data['object_story_id'] == 'p1_777'
+    assert 'object_story_spec' not in data
+    assert data['url_tags'] == 'utm_source=Meta'
+    spec = json.loads(data['degrees_of_freedom_spec'])['creative_features_spec']
+    assert spec['image_animation'] == {'enroll_status': 'OPT_OUT'}
+    assert spec['enhance_cta'] == {'enroll_status': 'OPT_OUT'}  # untouched, carried
+    assert 'standard_enhancements' not in spec
+    assert fake.entities['804']['creative_id'] == 'new1'
+    assert 'creative cr-post -> new1' in out
+
+
+def test_apply_enh_afs_happy_path_carries_specs_verbatim(fake):
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '801',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    out = text(apply(list(toks.values())))
+    assert 'applied=1' in out
+    (_, data), = _created_creatives(fake)
+    assert json.loads(data['object_story_spec']) == \
+        ENTITIES['cr-afs']['object_story_spec']
+    assert json.loads(data['asset_feed_spec']) == ENTITIES['cr-afs']['asset_feed_spec']
+    assert data['url_tags'] == 'utm_source=Meta'
+    spec = json.loads(data['degrees_of_freedom_spec'])['creative_features_spec']
+    assert 'standard_enhancements' not in spec  # unsendable since v22
+    assert spec['inline_comment'] == {'enroll_status': 'OPT_OUT'}
+    assert spec['video_uncrop'] == {'enroll_status': 'OPT_OUT'}
+    # untouched explicit OPT_OUT entries are preserved byte-for-byte
+    assert spec['product_extensions'] == \
+        ENTITIES['cr-afs']['degrees_of_freedom_spec']['creative_features_spec']['product_extensions']
+    assert fake.entities['801']['creative_id'] == 'new1'
+
+
+def test_apply_enh_copy_mismatch_leaves_ad_untouched(fake):
+    """If the created copy does not read back identical to the original,
+    the ad must NOT be switched and the orphan copy must be discarded."""
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '801',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    fake.corrupt_create = True
+    out = text(apply(list(toks.values())))
+    assert 'copy_mismatch=1' in out and 'NOT switched' in out
+    assert fake.entities['801']['creative_id'] == 'cr-afs'  # untouched
+    assert fake.entities['new1'].get('status') == 'DELETED'  # orphan discarded
+    repoints = [(ep, d) for ep, d in fake.posts if ep == '801']
+    assert repoints == []
+
+
+def test_apply_enh_stale_on_spec_drift(fake):
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '804',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    fake.entities['cr-post']['degrees_of_freedom_spec'][
+        'creative_features_spec']['video_uncrop'] = {'enroll_status': 'OPT_IN'}
+    out = text(apply(list(toks.values())))
+    assert 'stale=1' in out
+    assert _created_creatives(fake) == []
+    assert fake.entities['804']['creative_id'] == 'cr-post'
+
+
+def test_apply_enh_stale_on_creative_swap(fake):
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '804',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    fake.entities['804']['creative_id'] = 'cr-plain'  # someone swapped it
+    out = text(apply(list(toks.values())))
+    assert 'stale=1' in out
+    assert _created_creatives(fake) == []
+
+
+def test_apply_enh_already_applied(fake):
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '804',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    fake.entities['cr-post']['degrees_of_freedom_spec'][
+        'creative_features_spec']['image_animation'] = {'enroll_status': 'OPT_OUT'}
+    out = text(apply(list(toks.values())))
+    assert 'already_applied=1' in out
+    assert _created_creatives(fake) == []
+
+
+def test_apply_enh_idempotent_double_run(fake):
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '804',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    assert 'applied=1' in text(apply(list(toks.values())))
+    out = text(apply(list(toks.values())))
+    assert 'already_applied=1' in out
+    assert len(_created_creatives(fake)) == 1  # only the first run created a copy
+
+
+def test_apply_enh_verify_failed_when_meta_ignores_swap(fake):
+    """Mirrors the stop_time lesson: Meta can answer success:true and change
+    nothing, so only the post-write read decides."""
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '804',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    fake.ignore_ad_repoint = True
+    out = text(apply(list(toks.values())))
+    assert 'verify_failed=1' in out
+    assert fake.entities['804']['creative_id'] == 'cr-post'
+
+
+def test_apply_enh_silently_dropped_feature_is_reported(fake):
+    """Meta drops OPT_OUT entries it deems inapplicable; the row still
+    applies but the output must say which features came back unset."""
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '804',
+                                 'field': 'enhancements_off',
+                                 'new_value': ['image_animation', 'cv_transformation']}))
+    fake.strip_on_create = {'cv_transformation'}
+    out = text(apply(list(toks.values())))
+    assert 'applied=1' in out
+    assert 'cv_transformation' in out and 'came back unset' in out
+    assert fake.entities['804']['creative_id'] == 'new1'
+
+
+def test_apply_enh_mixed_batch_with_budget(fake):
+    toks, _ = tokens_of(preview(
+        {'entity_type': 'campaign', 'entity_id': '901',
+         'field': 'lifetime_budget', 'new_value': 600},
+        {'entity_type': 'ad', 'entity_id': '804',
+         'field': 'enhancements_off', 'new_value': 'ALL_ON'},
+    ))
+    out = text(apply(list(toks.values())))
+    assert 'applied=2' in out
+    assert fake.entities['901']['lifetime_budget'] == '60000'
+    assert fake.entities['804']['creative_id'] == 'new1'
+
+
+def test_apply_enh_log_carries_audit_context(fake):
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '804',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    handler = _capture()
+    try:
+        out = text(apply(list(toks.values())))
+    finally:
+        write_server.logger.removeHandler(handler)
+    joined = '\n'.join(handler.lines)
+    assert '"Ad Post"' in joined and 'act=42' in joined
+    assert 'enhancements_off: image_animation OPT_OUT' in joined
+    assert 'creative cr-post -> new1' in joined
+    assert 'approved_by=password' in joined
+    batch_id = re.search(r'batch=([0-9a-f]{8})', out).group(1)
+    assert f'batch={batch_id}' in joined
+
+
+def test_apply_enh_preserves_legacy_bundle_opt_out(fake):
+    """An explicit standard_enhancements OPT_OUT cannot ride onto the copy
+    (the key is unsendable), so it must be preserved as explicit sub-feature
+    opt-outs - otherwise the swap would silently re-enable enhancements."""
+    out = preview({'entity_type': 'ad', 'entity_id': '805',
+                   'field': 'enhancements_off', 'new_value': 'ALL_ON'})
+    toks, rows = tokens_of(out)
+    assert rows[0]['result'] == 'ready'
+    assert 'preserves that as explicit sub-feature opt-outs' in rows[0]['warnings']
+    out = text(apply(list(toks.values())))
+    assert 'applied=1' in out
+    (_, data), = _created_creatives(fake)
+    spec = json.loads(data['degrees_of_freedom_spec'])['creative_features_spec']
+    assert 'standard_enhancements' not in spec
+    for sub in write_server.LEGACY_BUNDLE_SUBFEATURES:
+        assert spec[sub] == {'enroll_status': 'OPT_OUT'}
+    assert spec['image_animation'] == {'enroll_status': 'OPT_OUT'}  # the flip
+    # empty-string url_tags on the original must not fail the content diff
+    assert 'url_tags' not in data
+    assert fake.entities['805']['creative_id'] == 'new1'
+
+
+def test_apply_enh_nontarget_flip_back_refused(fake):
+    """A carried (non-target) OPT_OUT that Meta returns as OPT_IN on the
+    copy would re-enable a feature the operator had off: refuse the swap."""
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '804',
+                                 'field': 'enhancements_off',
+                                 'new_value': ['image_animation']}))
+    fake.flip_on_create = {'enhance_cta'}  # carried entry, not a target
+    out = text(apply(list(toks.values())))
+    assert 'error=1' in out and 'enhance_cta' in out and 'NOT switched' in out
+    assert fake.entities['804']['creative_id'] == 'cr-post'
+    assert fake.entities['new1'].get('status') == 'DELETED'
+
+
+def test_apply_enh_verify_failed_keeps_copy(fake):
+    """On verify_failed the copy is kept: the swap may have landed with
+    delayed propagation, and deleting an in-use creative breaks the ad."""
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '804',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    fake.ignore_ad_repoint = True
+    out = text(apply(list(toks.values())))
+    assert 'verify_failed=1' in out and 'was kept' in out
+    assert fake.entities['new1'].get('status') != 'DELETED'
+
+
+def test_create_ad_creative_never_retries(monkeypatch):
+    """Creative creation is not idempotent: a retried timeout could create a
+    duplicate orphan, so the client must give it a single attempt."""
+    calls = []
+
+    class FakeResp:
+        ok = False
+        status_code = 500
+        text = 'boom'
+        def json(self):
+            return {'error': {'message': 'server boom', 'code': 1}}
+    monkeypatch.setattr('facebook_client.requests.post',
+                        lambda *a, **k: (calls.append(1), FakeResp())[1])
+    monkeypatch.setattr('facebook_client.RETRY_WAITS', (0, 0, 0))
+    c = FacebookAdsClient(access_token='t')
+    with pytest.raises(FacebookAPIError):
+        c.create_ad_creative('42', {'name': 'x'})
+    assert len(calls) == 1  # no retry despite a retryable status
+    calls.clear()
+    with pytest.raises(FacebookAPIError):
+        c.update_object('123', {'daily_budget': '100'})
+    assert len(calls) == 4  # idempotent updates still retry
+
+
+def test_preview_enh_warns_when_page_visibly_unassigned(fake):
+    """A non-empty page listing that lacks the creative's page is evidence:
+    warn and shout CAUTION before a code gets burned (the live code-10 lesson)."""
+    fake.assigned_pages = ['some-other-page']
+    out = preview({'entity_type': 'ad', 'entity_id': '801',
+                   'field': 'enhancements_off', 'new_value': 'ALL_ON'})
+    toks, rows = tokens_of(out)
+    assert toks.get('801:enhancements_off')  # warning only, token still issued
+    assert 'page: the creative posts under Page p1' in (rows[0]['warnings'] or '')
+    assert 'CAUTION' in out and 'FAIL at apply' in out
+
+
+def test_preview_enh_empty_page_listing_stays_quiet(fake):
+    """VERIFIED LIVE 2026-11-30: /me/assigned_pages returned [] for a system
+    user whose page grant worked, so an empty listing is unknown, not proof
+    of missing access - it must never false-alarm."""
+    fake.assigned_pages = []
+    out = preview({'entity_type': 'ad', 'entity_id': '801',
+                   'field': 'enhancements_off', 'new_value': 'ALL_ON'})
+    _, rows = tokens_of(out)
+    assert 'page:' not in (rows[0]['warnings'] or '')
+    assert 'CAUTION' not in out
+
+
+def test_preview_enh_page_listing_error_stays_quiet(fake):
+    fake.fail_get['me/assigned_pages'] = FacebookAPIError('nope', code=10)
+    out = preview({'entity_type': 'ad', 'entity_id': '801',
+                   'field': 'enhancements_off', 'new_value': 'ALL_ON'})
+    _, rows = tokens_of(out)
+    assert 'page:' not in (rows[0]['warnings'] or '')
+
+
+def test_preview_enh_page_listing_fetched_once_per_batch(fake):
+    preview({'entity_type': 'ad', 'entity_id': '801',
+             'field': 'enhancements_off', 'new_value': 'ALL_ON'},
+            {'entity_type': 'ad', 'entity_id': '804',
+             'field': 'enhancements_off', 'new_value': 'ALL_ON'})
+    assert len([c for c in fake.calls if c[0] == '/me/assigned_pages']) == 1
+
+
+def test_error_mapping_dev_mode_and_page_permission():
+    """The two live-discovered apply blockers must map to their exact fixes."""
+    from rendering import _error_message
+    msg = _error_message(FacebookAPIError(
+        'Ads creative post was created by an app that is in development mode. '
+        'It must be in public to create this ad.', code=100))
+    assert 'Live mode' in msg and 'developers.facebook.com' in msg
+    msg = _error_message(FacebookAPIError(
+        'Application does not have permission for this action - Missing Page '
+        'permission: To create posts for Page 123, contact an admin.', code=10))
+    assert 'Page' in msg and 'System users' in msg and 'Advertiser' in msg
+
+
+def test_apply_enh_creative_create_error_is_isolated(fake):
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '804',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    fake.fail_post = FacebookAPIError(
+        'Invalid parameter', code=100, subcode=1815573)
+    out = text(apply(list(toks.values())))
+    assert 'error=1' in out and 'immutable' in out
+    assert fake.entities['804']['creative_id'] == 'cr-post'
 
 
 def test_apply_error_rows_are_logged(fake):
