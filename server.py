@@ -37,9 +37,16 @@ and contain no performance data.
 Advantage+ creative enhancements live on the ad's CREATIVE: meta_ads_list_ads with
 include_enhancements=true summarizes them per ad; meta_ads_get_creatives lists the full
 ON/OFF feature names. A feature not listed either way is unset and follows Meta's
-defaults (often ON); 'UNSET' means the creative carries no spec at all. Campaign/ad-set
-Advantage+ (audience, placements) is read via meta_ads_list_adsets extra_fields
-(e.g. 'targeting')."""
+defaults (often ON); 'UNSET' means the creative carries no spec at all.
+Advantage+ AUDIENCE and the other targeting expansions live on the AD SET:
+meta_ads_list_adsets with include_advantage=true summarizes them per ad set
+(advantage_audience ON/OFF/UNSET, expansions_on/off with names like
+individual_setting.gender, detailed_targeting, lookalike, custom_audience, and a
+placements column where 'Advantage+(auto)' means no placement restrictions exist).
+Advantage+ placements has no API off-switch: turning it off means choosing explicit
+placements, which is done in Ads Manager, not via these tools. Carousel auto-ordering
+(multi_share_optimized) shows per creative in meta_ads_get_creatives as
+carousel_auto_order; absent means ON (Meta's default is true)."""
 
 mcp = FastMCP("meta_ads_mcp", instructions=INSTRUCTIONS, include_fastmcp_meta=False)
 
@@ -274,6 +281,77 @@ def meta_ads_list_campaigns(
 _ADSET_BASE_KEYS = ("id", "name", "campaign_id", "effective_status", "daily_budget",
                     "lifetime_budget", "promoted_object", "created_time", "updated_time")
 
+# Explicit placement keys in a targeting spec; when NONE of them is present
+# the ad set runs Advantage+ placements (automatic). publisher_platforms is
+# the headline list; the *_positions keys refine within a platform.
+_PLACEMENT_KEYS = ("publisher_platforms", "facebook_positions", "instagram_positions",
+                   "messenger_positions", "audience_network_positions",
+                   "threads_positions", "device_platforms")
+
+
+def _advantage_summary(targeting: Optional[Dict[str, Any]]) -> Tuple[str, List[str], List[str], str]:
+    """(advantage_audience state, expansions ON, expansions OFF, placements).
+
+    Expansion names are the exact keys the write server's
+    targeting_expansion_off accepts. Keys are read dynamically (the live
+    fleet shows undocumented ones like creative_audience_pairing), never
+    allowlisted. 1 = ON, 0 = OFF; a missing key follows Meta's defaults.
+    """
+    t = targeting or {}
+    ta = t.get("targeting_automation") or {}
+    aa = ta.get("advantage_audience")
+    if aa == 1:
+        aa_state = "ON"
+    elif aa == 0:
+        aa_state = "OFF"
+    elif aa is None:
+        aa_state = "UNSET(defaults apply)"
+    else:
+        aa_state = f"{aa!r}"  # not a 0/1 flag; never claim ON or OFF
+    on: List[str] = []
+    off: List[str] = []
+
+    def bucket(name: str, value: Any) -> None:
+        # Only explicit 0/1 flags get a verdict; any other shape is marked
+        # with '?' (present but not a flag - never rendered as OFF).
+        if value == 1:
+            on.append(name)
+        elif value == 0:
+            off.append(name)
+        else:
+            on.append(f"{name}?")
+
+    for k, v in sorted(ta.items()):
+        if k not in ("advantage_audience", "individual_setting"):
+            bucket(k, v)
+    for k, v in sorted((ta.get("individual_setting") or {}).items()):
+        bucket(f"individual_setting.{k}", v)
+    topt = t.get("targeting_optimization")
+    if topt == "expansion_all":
+        on.append("detailed_targeting")
+    elif topt == "none":
+        off.append("detailed_targeting")
+    elif topt is not None:
+        on.append("detailed_targeting?")
+    for k, v in sorted((t.get("targeting_relaxation_types") or {}).items()):
+        bucket(k, v)
+    if any(k in t for k in _PLACEMENT_KEYS):
+        plats = t.get("publisher_platforms")
+        placements = SEP.join(plats) if plats else "manual"
+    else:
+        placements = "Advantage+(auto)"
+    return aa_state, on, off, placements
+
+
+ADVANTAGE_NOTE = (
+    "note: advantage_audience is the ad set's Advantage+ audience flag; UNSET means "
+    "the spec carries no flag and Meta's defaults apply (often ON for new ad sets). "
+    "expansions_on lists the other expansion flags explicitly ON (names are what "
+    "the write server's targeting_expansion_off accepts; a trailing ? marks a value "
+    "that is not a 0/1 flag - inspect via extra_fields=['targeting']); "
+    "expansions_off counts flags explicitly OFF; an unlisted flag follows "
+    "Meta's defaults. placements 'Advantage+(auto)' = no placement restrictions.")
+
 
 @mcp.tool(name="meta_ads_list_adsets",
           annotations={"title": "List Meta Ad Sets (settings, no metrics)", **READONLY}, output_schema=None)
@@ -285,6 +363,7 @@ def meta_ads_list_adsets(
     created_after: Optional[str] = None,
     created_before: Optional[str] = None,
     updated_after: Optional[str] = None,
+    include_advantage: bool = False,
     extra_fields: Optional[List[str]] = None,
     extra_filters: Optional[List[dict]] = None,
     format: Format = "compact",
@@ -305,6 +384,9 @@ def meta_ads_list_adsets(
             show as CAMPAIGN_PAUSED.
         name_contains: CASE-SENSITIVE substring match on name.
         created_after / created_before / updated_after: YYYY-MM-DD bounds.
+        include_advantage: Also return the Advantage+ audience / targeting
+            expansion / placements columns (semantics in the server
+            instructions and output note).
         extra_fields: Extra ad set fields to append, e.g. 'optimization_goal',
             'bid_strategy', 'start_time', 'end_time', 'targeting' (large).
         extra_filters: Raw Meta {field, operator, value} triples AND'd in.
@@ -312,14 +394,19 @@ def meta_ads_list_adsets(
 
     Returns:
         Rows with id, name, campaign_id, status, budgets (account currency),
-        the flattened promoted_object columns, created, updated.
+        the flattened promoted_object columns, created, updated
+        (+ advantage_audience, expansions_on, expansions_off, placements
+        when include_advantage).
     """
     try:
+        requested_fields = list(extra_fields or [])
+        if include_advantage and "targeting" not in requested_fields:
+            requested_fields.append("targeting")
         response = _get_client().get_ad_sets(
             account_id,
             campaign_id=campaign_id,
             effective_status=_statuses(status),
-            extra_fields=extra_fields,
+            extra_fields=requested_fields or None,
             name_contains=name_contains,
             created_after=created_after,
             created_before=created_before,
@@ -345,14 +432,28 @@ def meta_ads_list_adsets(
                 "created": _day(a.get("created_time")),
                 "updated": _day(a.get("updated_time")),
             }
+            if include_advantage:
+                aa, on, off, placements = _advantage_summary(a.get("targeting"))
+                row["advantage_audience"] = aa
+                row["expansions_on"] = SEP.join(on) if on else "(none)"
+                row["expansions_off"] = len(off)
+                row["placements"] = placements
             for k, v in a.items():
                 if k not in _ADSET_BASE_KEYS:
+                    # The raw targeting spec is huge; include_advantage
+                    # summarizes it instead, unless it was explicitly asked for.
+                    if k == "targeting" and include_advantage and \
+                            "targeting" not in (extra_fields or []):
+                        continue
                     row[k] = v
             rows.append(row)
         rows, truncated = _truncate(rows, MAX_LIST_ROWS,
                                     "narrow with campaign_id, status or name_contains")
+        note = _pages_note(response)
+        if include_advantage and rows:
+            note = f"{note}\n{ADVANTAGE_NOTE}" if note else ADVANTAGE_NOTE
         return _render_rows("adsets", rows, format,
-                            note=_pages_note(response), truncated=truncated)
+                            note=note, truncated=truncated)
     except ToolError:
         raise
     except Exception as e:
@@ -497,6 +598,12 @@ def _creative_rows(cid: str, c: Dict[str, Any]) -> List[Dict[str, Any]]:
     for i, slide in enumerate(link.get("child_attachments") or [], 1):
         add(f"slide{i}_headline", slide.get("name"))
         add(f"slide{i}_description", slide.get("description"))
+    if link.get("child_attachments"):
+        # Carousel toggles default to true: an ABSENT flag means ON.
+        mso = link.get("multi_share_optimized")
+        add("carousel_auto_order", "ON(default)" if mso is None else ("ON" if mso else "OFF"))
+        mec = link.get("multi_share_end_card")
+        add("carousel_end_card", "ON(default)" if mec is None else ("ON" if mec else "OFF"))
     afs = c.get("asset_feed_spec") or {}
     for i, b in enumerate(afs.get("bodies") or [], 1):
         add(f"afs_body{i}", b.get("text"))

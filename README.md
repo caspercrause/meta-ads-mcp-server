@@ -21,7 +21,7 @@ Two Model Context Protocol (MCP) servers for the Meta (Facebook) Marketing API, 
 |------|---------|
 | `meta_ads_list_accounts` | Discover ad accounts (the entry point) |
 | `meta_ads_list_campaigns` | List campaigns with server-side filters |
-| `meta_ads_list_adsets` | List ad sets; promoted_object flattened into pixel columns |
+| `meta_ads_list_adsets` | List ad sets; promoted_object flattened into pixel columns; `include_advantage=true` adds Advantage+ audience / expansion / placement columns |
 | `meta_ads_list_ads` | List ads with creative ids, public preview links, and (opt-in) Advantage+ creative enhancement status |
 | `meta_ads_get_creatives` | Batch-fetch ad copy and enhancement ON/OFF feature lists for up to 50 creatives |
 | `meta_ads_get_insights` | Performance reporting at any level (the single reporting tool) |
@@ -173,7 +173,7 @@ Caveats:
 
 ## Write server
 
-`write_server.py` is a second, independently deployed MCP server. Its scope is deliberately tiny: change an **existing** daily budget, lifetime budget, or end date on a campaign or ad set, or turn Advantage+ creative enhancement features **off** on an ad. It never changes statuses, never switches an entity between daily and lifetime budgeting, never adds a budget where none exists, and never turns an enhancement feature on.
+`write_server.py` is a second, independently deployed MCP server. Its scope is deliberately tiny: change an **existing** daily budget, lifetime budget, or end date on a campaign or ad set, turn Advantage+ creative enhancement features **off** on an ad, turn Advantage+ targeting expansion flags **off** on an ad set, or turn carousel auto-ordering (`multi_share_optimized`) **off** on an ad. It never changes statuses, never switches an entity between daily and lifetime budgeting, never adds a budget where none exists, and never turns any Advantage+ feature on.
 
 Every change is a two-step, human-in-the-loop flow:
 
@@ -203,6 +203,18 @@ Meta ad creatives are immutable, so there is no in-place toggle: applying create
 - The preview warns that Meta typically re-reviews the ad after a creative swap and treats it as a significant edit, which can reset the ad set's learning phase - plan the change accordingly on live ads.
 
 The legacy `standard_enhancements` bundle cannot be written since API v22. When it is still `OPT_IN` on an old creative, targeting it (or using `ALL_ON`) expands it into explicit opt-outs of its sub-features; a partial opt-out that would silently drop the bundle is refused instead.
+
+### Advantage+ targeting expansion opt-outs
+
+The ad-set-level `targeting_expansion_off` change turns Meta's audience expansion flags OFF: Advantage+ audience (`advantage_audience`), the per-dimension suggestions (`individual_setting.age` / `.gender` / `.geo` and whatever Meta adds next), Advantage detailed targeting (`detailed_targeting`), and the lookalike / custom audience relaxations. `new_value` is a list of names exactly as the read server's `include_advantage` columns show them, or `ALL_ON` for every flag currently explicitly on.
+
+Meta replaces an ad set's `targeting` atomically, so the server reads the full spec, flips **only** the named flags on a deep copy (unknown keys, including undocumented automation flags, are preserved verbatim), writes the spec back, and then verifies two things: every flag reads back with its **explicit** off value (a flag that merely disappeared counts as `verify_failed`, because absent means Meta's defaults apply, not off), and everything outside the three automation containers is byte-identical to the pre-write read. Any unexpected difference is reported loudly as `applied_drift` with the changed keys named. One honest limit applies: the diff can only cover what the API serializes on reads - a field Meta stores but never returns would be invisible to it, which is the same blind spot Ads Manager's own read-modify-write has. The change token is bound to a hash of the entire live targeting spec, so any concurrent edit makes the row `stale`. Reservation (reach & frequency) ad sets are refused, flags that are UNSET can only be opted out by naming them explicitly (never via `ALL_ON`), and the preview warns about the learning-phase reset and the `age_range` coupling when Advantage+ audience is being turned off.
+
+Advantage+ **placements** is read-only by design: the API has no off-flag - turning it off means choosing explicit placements, which is a human decision made in Ads Manager.
+
+### Carousel auto-ordering opt-out
+
+The ad-level `multi_share_optimized_off` change (new_value `'off'`) unticks "automatically show the best performing cards first" on a `link_data` carousel. The flag defaults to **true**, so an absent flag counts as ON. It applies through the same creative copy-and-swap chain as the enhancement opt-outs and carries every enhancement opt-out over to the copy, so it can never silently re-enable an AI feature. Carousels with more than 5 cards are refused (Meta allows 6-10 cards only while auto-ordering is on), as are existing-post (`object_story_id`) and catalog creatives.
 
 ### Operator enrollment
 

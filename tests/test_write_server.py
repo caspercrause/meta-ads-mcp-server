@@ -139,6 +139,94 @@ ENTITIES = {
     '804': {'id': '804', 'name': 'Ad Post', 'effective_status': 'ACTIVE',
             'account_id': '42', 'adset_id': '911', 'campaign_id': '903',
             'creative_id': 'cr-post'},
+    # ------------- targeting expansion fixtures (ad sets + campaigns) ----
+    # Rich spec: AA on, mixed individual settings, an undocumented flag,
+    # detailed targeting on, lookalike on / custom audience off, age_range.
+    '908': {'id': '908', 'name': 'Expansion Camp', 'effective_status': 'ACTIVE',
+            'account_id': '42'},
+    '916': {'id': '916', 'name': 'AS Expansions', 'effective_status': 'ACTIVE',
+            'daily_budget': '2500', 'account_id': '42', 'campaign_id': '908',
+            'targeting': {
+                'age_min': 18, 'age_max': 65, 'age_range': [25, 35],
+                'geo_locations': {'countries': ['CH']},
+                'locales': [6],
+                'publisher_platforms': ['facebook', 'instagram'],
+                'brand_safety_content_filter_levels': ['FEED_STANDARD'],
+                'targeting_automation': {
+                    'advantage_audience': 1,
+                    'creative_audience_pairing': 0,
+                    'individual_setting': {'age': 0, 'gender': 1, 'geo': 1}},
+                'targeting_optimization': 'expansion_all',
+                'targeting_relaxation_types': {'lookalike': 1,
+                                               'custom_audience': 0}}},
+    # Old ad set: no targeting_automation at all (advantage_audience UNSET).
+    '917': {'id': '917', 'name': 'AS Unset', 'effective_status': 'ACTIVE',
+            'daily_budget': '1000', 'account_id': '42', 'campaign_id': '908',
+            'targeting': {'age_min': 25, 'age_max': 44,
+                          'geo_locations': {'countries': ['CH']}}},
+    # Reservation (reach & frequency) campaign and its ad set.
+    '906': {'id': '906', 'name': 'RF Camp', 'effective_status': 'ACTIVE',
+            'account_id': '42', 'buying_type': 'RESERVED'},
+    '918': {'id': '918', 'name': 'AS Reserved', 'effective_status': 'ACTIVE',
+            'daily_budget': '1000', 'account_id': '42', 'campaign_id': '906',
+            'targeting': {'geo_locations': {'countries': ['CH']},
+                          'targeting_automation': {'advantage_audience': 1}}},
+    # HEF (special ad category) campaign and its ad set.
+    '907': {'id': '907', 'name': 'Housing Camp', 'effective_status': 'ACTIVE',
+            'account_id': '42', 'special_ad_categories': ['HOUSING']},
+    '919': {'id': '919', 'name': 'AS Housing', 'effective_status': 'ACTIVE',
+            'daily_budget': '1000', 'account_id': '42', 'campaign_id': '907',
+            'targeting': {'geo_locations': {'countries': ['CH']},
+                          'targeting_automation': {'advantage_audience': 1}}},
+    # ------------- carousel (multi_share_optimized) fixtures -------------
+    # link_data carousel, flag ABSENT (= ON, Meta default), enhancements
+    # already partly opted out (must carry over to the copy).
+    'cr-car': {
+        'id': 'cr-car', 'name': 'Carousel creative', 'account_id': '42',
+        'object_story_spec': {'page_id': 'p1', 'link_data': {
+            'message': 'm', 'link': 'https://x',
+            'child_attachments': [{'name': 's1', 'link': 'https://x/1'},
+                                  {'name': 's2', 'link': 'https://x/2'},
+                                  {'name': 's3', 'link': 'https://x/3'}]}},
+        'url_tags': 'utm_source=Meta',
+        'degrees_of_freedom_spec': {'creative_features_spec': {
+            'inline_comment': {'enroll_status': 'OPT_OUT'},
+            'image_animation': {'enroll_status': 'OPT_IN'}}}},
+    '806': {'id': '806', 'name': 'Ad Carousel', 'effective_status': 'ACTIVE',
+            'account_id': '42', 'adset_id': '911', 'campaign_id': '903',
+            'creative_id': 'cr-car'},
+    # 6-card carousel with the flag explicitly true (needs trimming first).
+    'cr-car6': {
+        'id': 'cr-car6', 'name': 'Six cards', 'account_id': '42',
+        'object_story_spec': {'page_id': 'p1', 'link_data': {
+            'message': 'm', 'link': 'https://x', 'multi_share_optimized': True,
+            'child_attachments': [{'name': f's{i}', 'link': f'https://x/{i}'}
+                                  for i in range(6)]}}},
+    '807': {'id': '807', 'name': 'Ad SixCards', 'effective_status': 'ACTIVE',
+            'account_id': '42', 'adset_id': '911', 'campaign_id': '903',
+            'creative_id': 'cr-car6'},
+    # Carousel already explicitly off.
+    'cr-caroff': {
+        'id': 'cr-caroff', 'name': 'Carousel off', 'account_id': '42',
+        'object_story_spec': {'page_id': 'p1', 'link_data': {
+            'message': 'm', 'link': 'https://x', 'multi_share_optimized': False,
+            'child_attachments': [{'name': 's1', 'link': 'https://x/1'},
+                                  {'name': 's2', 'link': 'https://x/2'}]}}},
+    '808': {'id': '808', 'name': 'Ad CarouselOff', 'effective_status': 'ACTIVE',
+            'account_id': '42', 'adset_id': '911', 'campaign_id': '903',
+            'creative_id': 'cr-caroff'},
+    # Carousel whose legacy enhancement bundle is still OPT_IN (blocked).
+    'cr-carleg': {
+        'id': 'cr-carleg', 'name': 'Carousel legacy', 'account_id': '42',
+        'object_story_spec': {'page_id': 'p1', 'link_data': {
+            'message': 'm', 'link': 'https://x',
+            'child_attachments': [{'name': 's1', 'link': 'https://x/1'},
+                                  {'name': 's2', 'link': 'https://x/2'}]}},
+        'degrees_of_freedom_spec': {'creative_features_spec': {
+            'standard_enhancements': {'enroll_status': 'OPT_IN'}}}},
+    '809': {'id': '809', 'name': 'Ad CarouselLegacy', 'effective_status': 'ACTIVE',
+            'account_id': '42', 'adset_id': '911', 'campaign_id': '903',
+            'creative_id': 'cr-carleg'},
 }
 
 
@@ -157,6 +245,9 @@ class FakeGraph:
         self.flip_on_create = set()    # feature keys Meta flips to OPT_IN on create
         self.corrupt_create = False    # created copy comes back with wrong content
         self.ignore_ad_repoint = False  # POST succeeds but the ad keeps its creative
+        self.strip_targeting_keys = set()  # keys Meta drops on a targeting write
+        self.revert_aa_on_write = False    # Meta silently keeps advantage_audience on
+        self.drift_targeting = None        # dict merged into targeting after a write
 
     def __call__(self, endpoint, params=None, method='GET', data=None, retries=True):
         params = dict(params or {})
@@ -197,7 +288,17 @@ class FakeGraph:
                     entity['creative_id'] = json.loads(data['creative'])['creative_id']
                 return {'success': True}
             for k, v in (data or {}).items():
+                if k == 'targeting' and isinstance(v, str):
+                    v = json.loads(v)
                 entity[k] = v
+            if 'targeting' in (data or {}):
+                t = entity['targeting']
+                for key in self.strip_targeting_keys:
+                    t.pop(key, None)
+                if self.revert_aa_on_write:
+                    t.setdefault('targeting_automation', {})['advantage_audience'] = 1
+                if self.drift_targeting:
+                    t.update(self.drift_targeting)
             return {'success': True}
         if obj_id in self.fail_get:
             raise self.fail_get.pop(obj_id)
@@ -217,7 +318,8 @@ class FakeGraph:
         if 'campaign{' in fields and entity.get('campaign_id'):
             parent = self.entities[entity['campaign_id']]
             entity['campaign'] = {k: parent[k] for k in
-                                  ('id', 'daily_budget', 'lifetime_budget')
+                                  ('id', 'daily_budget', 'lifetime_budget',
+                                   'buying_type', 'special_ad_categories')
                                   if k in parent}
         if 'creative{' in fields and entity.get('creative_id'):
             entity['creative'] = copy.deepcopy(self.entities[entity['creative_id']])
@@ -982,7 +1084,7 @@ def test_preview_enh_field_entity_pairing(fake):
 def test_preview_enh_invalid_keys_blocked(fake):
     out = preview({'entity_type': 'ad', 'entity_id': '804',
                    'field': 'enhancements_off', 'new_value': ['Bad-Key!']})
-    assert 'blocked=1' in out and 'not valid feature keys' in out
+    assert 'blocked=1' in out and 'not valid feature names' in out
     out = preview({'entity_type': 'ad', 'entity_id': '804',
                    'field': 'enhancements_off', 'new_value': 42})
     assert 'blocked=1' in out
@@ -1300,3 +1402,402 @@ def test_apply_error_rows_are_logged(fake):
     assert 'error=1' in out
     assert any(line.startswith('error campaign 902 daily_budget:')
                and 'batch=' in line for line in handler.lines)
+
+
+# ------------------------------------------- targeting expansion previews
+
+def test_preview_expansion_all_on(fake):
+    out = preview({'entity_type': 'adset', 'entity_id': '916',
+                   'field': 'targeting_expansion_off', 'new_value': 'ALL_ON'})
+    toks, rows = tokens_of(out)
+    assert 'ready=1' in out
+    r = rows[0]
+    assert r['current'] == ('advantage_audience individual_setting.gender '
+                            'individual_setting.geo detailed_targeting lookalike')
+    assert r['proposed'] == r['current']  # everything ON gets flipped
+    assert '"advantage_audience": 0'.replace(' ', '') in r['api_value'].replace(' ', '')
+    assert '"lookalike":0' in r['api_value'].replace(' ', '')
+    assert '"creative_audience_pairing":0' in r['api_value'].replace(' ', '')
+    assert 'significant edit' in r['warnings']
+    assert 'age suggestion' in r['warnings'] and '[25, 35]' in r['warnings']
+    assert toks['916:targeting_expansion_off']
+
+
+def test_preview_expansion_named_single(fake):
+    out = preview({'entity_type': 'adset', 'entity_id': '916',
+                   'field': 'targeting_expansion_off',
+                   'new_value': ['individual_setting.gender']})
+    _, rows = tokens_of(out)
+    assert 'ready=1' in out
+    assert rows[0]['proposed'] == 'individual_setting.gender'
+    # No advantage_audience flip, so no age warning.
+    assert 'age suggestion' not in (rows[0]['warnings'] or '')
+
+
+def test_preview_expansion_string_list_parses(fake):
+    out = preview({'entity_type': 'adset', 'entity_id': '916',
+                   'field': 'targeting_expansion_off',
+                   'new_value': 'individual_setting.gender, lookalike'})
+    _, rows = tokens_of(out)
+    assert rows[0]['proposed'] == 'individual_setting.gender lookalike'
+
+
+def test_preview_expansion_already_off_is_no_change(fake):
+    out = preview({'entity_type': 'adset', 'entity_id': '916',
+                   'field': 'targeting_expansion_off',
+                   'new_value': ['custom_audience']})
+    assert 'no_change=1' in out and 'already OFF' in out
+
+
+def test_preview_expansion_unset_default_on_allowed_with_warning(fake):
+    out = preview({'entity_type': 'adset', 'entity_id': '917',
+                   'field': 'targeting_expansion_off',
+                   'new_value': ['advantage_audience']})
+    _, rows = tokens_of(out)
+    assert 'ready=1' in out
+    assert 'UNSET' in rows[0]['warnings']
+    out = preview({'entity_type': 'adset', 'entity_id': '917',
+                   'field': 'targeting_expansion_off', 'new_value': ['lookalike']})
+    assert 'ready=1' in out and 'UNSET' in out
+
+
+def test_preview_expansion_all_on_blocked_when_unset(fake):
+    out = preview({'entity_type': 'adset', 'entity_id': '917',
+                   'field': 'targeting_expansion_off', 'new_value': 'ALL_ON'})
+    assert 'blocked=1' in out and 'UNSET' in out and 'advantage_audience' in out
+
+
+def test_preview_expansion_absent_individual_setting_blocked(fake):
+    out = preview({'entity_type': 'adset', 'entity_id': '916',
+                   'field': 'targeting_expansion_off',
+                   'new_value': ['individual_setting.device']})
+    assert 'blocked=1' in out and 'individual_setting.device' in out
+
+
+def test_preview_expansion_unknown_name_lists_known(fake):
+    out = preview({'entity_type': 'adset', 'entity_id': '916',
+                   'field': 'targeting_expansion_off', 'new_value': ['bogus_flag']})
+    assert 'blocked=1' in out and 'cannot opt out' in out
+    assert 'detailed_targeting' in out  # the accepted names are listed
+
+
+def test_preview_expansion_reserved_buying_blocked(fake):
+    out = preview({'entity_type': 'adset', 'entity_id': '918',
+                   'field': 'targeting_expansion_off', 'new_value': 'ALL_ON'})
+    assert 'blocked=1' in out and 'reservation' in out
+
+
+def test_preview_expansion_pairing_enforced(fake):
+    out = preview({'entity_type': 'ad', 'entity_id': '801',
+                   'field': 'targeting_expansion_off', 'new_value': 'ALL_ON'})
+    assert 'blocked=1' in out and "'adset'" in out
+    out = preview({'entity_type': 'campaign', 'entity_id': '903',
+                   'field': 'targeting_expansion_off', 'new_value': 'ALL_ON'})
+    assert 'blocked=1' in out
+
+
+def test_preview_expansion_hef_warning(fake):
+    out = preview({'entity_type': 'adset', 'entity_id': '919',
+                   'field': 'targeting_expansion_off', 'new_value': 'ALL_ON'})
+    _, rows = tokens_of(out)
+    assert 'ready=1' in out
+    assert 'special ad category HOUSING' in rows[0]['warnings']
+
+
+def test_preview_expansion_catalog_warning_counts_in_caution(fake):
+    fake.entities['914']['targeting'] = {
+        'geo_locations': {'countries': ['CH']},
+        'targeting_automation': {'advantage_audience': 1}}
+    out = preview({'entity_type': 'adset', 'entity_id': '914',
+                   'field': 'targeting_expansion_off', 'new_value': 'ALL_ON'})
+    assert 'ready=1' in out and 'catalog:' in out and 'CAUTION' in out
+
+
+def test_preview_expansion_no_targeting_blocked(fake):
+    fake.entities['912'].pop('targeting', None)
+    out = preview({'entity_type': 'adset', 'entity_id': '912',
+                   'field': 'targeting_expansion_off', 'new_value': 'ALL_ON'})
+    assert 'blocked=1' in out and 'no targeting spec' in out
+
+
+# ------------------------------------------- targeting expansion applies
+
+def _expansion_token(entity_id='916', new_value='ALL_ON'):
+    toks, _ = tokens_of(preview({'entity_type': 'adset', 'entity_id': entity_id,
+                                 'field': 'targeting_expansion_off',
+                                 'new_value': new_value}))
+    return toks[f'{entity_id}:targeting_expansion_off']
+
+
+def test_apply_expansion_happy_path(fake):
+    tok = _expansion_token()
+    before = copy.deepcopy(fake.entities['916']['targeting'])
+    out = text(apply([tok]))
+    assert 'applied=1' in out
+    t = fake.entities['916']['targeting']
+    ta = t['targeting_automation']
+    assert ta['advantage_audience'] == 0
+    assert ta['individual_setting'] == {'age': 0, 'gender': 0, 'geo': 0}
+    assert ta['creative_audience_pairing'] == 0  # untouched (was already 0)
+    assert t['targeting_optimization'] == 'none'
+    assert t['targeting_relaxation_types'] == {'lookalike': 0, 'custom_audience': 0}
+    for key in ('age_min', 'age_max', 'age_range', 'geo_locations', 'locales',
+                'publisher_platforms', 'brand_safety_content_filter_levels'):
+        assert t[key] == before[key], key
+    # Exactly one write, to the ad set, carrying the whole spec as JSON.
+    writes = [(oid, d) for oid, d in fake.posts if 'targeting' in d]
+    assert len(writes) == 1 and writes[0][0] == '916'
+
+
+def test_apply_expansion_unset_write(fake):
+    tok = _expansion_token('917', ['advantage_audience'])
+    out = text(apply([tok]))
+    assert 'applied=1' in out
+    assert fake.entities['917']['targeting']['targeting_automation'] == {
+        'advantage_audience': 0}
+
+
+def test_apply_expansion_verify_failed_when_meta_keeps_flag(fake):
+    tok = _expansion_token()
+    fake.revert_aa_on_write = True
+    out = text(apply([tok]))
+    assert 'verify_failed=1' in out and 'advantage_audience' in out
+
+
+def test_apply_expansion_drift_detected(fake):
+    tok = _expansion_token()
+    fake.drift_targeting = {'locales': [24]}
+    out = text(apply([tok]))
+    assert 'applied_drift=1' in out and 'locales' in out
+
+
+def test_apply_expansion_tolerates_age_range_drop_with_aa_flip(fake):
+    tok = _expansion_token()
+    fake.strip_targeting_keys = {'age_range'}
+    out = text(apply([tok]))
+    assert 'applied=1' in out and 'applied_drift' not in out
+
+
+def test_apply_expansion_age_range_drop_without_aa_flip_is_drift(fake):
+    tok = _expansion_token('916', ['individual_setting.gender'])
+    fake.strip_targeting_keys = {'age_range'}
+    out = text(apply([tok]))
+    assert 'applied_drift=1' in out and 'age_range' in out
+
+
+def test_apply_expansion_stale_on_spec_change(fake):
+    tok = _expansion_token()
+    fake.entities['916']['targeting']['geo_locations']['countries'] = ['CH', 'LI']
+    out = text(apply([tok]))
+    assert 'stale=1' in out
+    # Nothing was written.
+    assert not any('targeting' in d for _, d in fake.posts)
+
+
+def test_apply_expansion_already_applied_second_run(fake):
+    tok = _expansion_token()
+    assert 'applied=1' in text(apply([tok]))
+    out = text(apply([tok]))
+    assert 'already_applied=1' in out
+
+
+# ------------------------------------------- carousel auto-order previews
+
+def test_preview_multi_share_ready(fake):
+    out = preview({'entity_type': 'ad', 'entity_id': '806',
+                   'field': 'multi_share_optimized_off', 'new_value': 'off'})
+    toks, rows = tokens_of(out)
+    assert 'ready=1' in out
+    r = rows[0]
+    assert r['current'] == 'ON(default)'
+    assert r['proposed'] == 'OFF'
+    assert r['api_value'] == 'multi_share_optimized=false'
+    assert 'carried over' in r['warnings'] and 'significant edit' in r['warnings']
+    assert toks['806:multi_share_optimized_off']
+
+
+def test_preview_multi_share_requires_off_value(fake):
+    out = preview({'entity_type': 'ad', 'entity_id': '806',
+                   'field': 'multi_share_optimized_off', 'new_value': 'on'})
+    assert 'blocked=1' in out and "must be 'off'" in out
+
+
+def test_preview_multi_share_blocks(fake):
+    out = preview({'entity_type': 'ad', 'entity_id': '807',
+                   'field': 'multi_share_optimized_off', 'new_value': 'off'})
+    assert 'blocked=1' in out and 'at most 5' in out
+    out = preview({'entity_type': 'ad', 'entity_id': '801',
+                   'field': 'multi_share_optimized_off', 'new_value': 'off'})
+    assert 'blocked=1' in out and 'not a link_data carousel' in out
+    out = preview({'entity_type': 'ad', 'entity_id': '804',
+                   'field': 'multi_share_optimized_off', 'new_value': 'off'})
+    assert 'blocked=1' in out and 'republish' in out
+    out = preview({'entity_type': 'ad', 'entity_id': '809',
+                   'field': 'multi_share_optimized_off', 'new_value': 'off'})
+    assert 'blocked=1' in out and 'standard_enhancements' in out
+    out = preview({'entity_type': 'ad', 'entity_id': '803',
+                   'field': 'multi_share_optimized_off', 'new_value': 'off'})
+    assert 'blocked=1' in out and 'catalog' in out
+    out = preview({'entity_type': 'adset', 'entity_id': '911',
+                   'field': 'multi_share_optimized_off', 'new_value': 'off'})
+    assert 'blocked=1' in out and "'ad'" in out
+
+
+def test_preview_multi_share_already_off(fake):
+    out = preview({'entity_type': 'ad', 'entity_id': '808',
+                   'field': 'multi_share_optimized_off', 'new_value': 'off'})
+    assert 'no_change=1' in out and 'already OFF' in out
+
+
+# ------------------------------------------- carousel auto-order applies
+
+def _mso_token(entity_id='806'):
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': entity_id,
+                                 'field': 'multi_share_optimized_off',
+                                 'new_value': 'off'}))
+    return toks[f'{entity_id}:multi_share_optimized_off']
+
+
+def test_apply_multi_share_happy_path(fake):
+    tok = _mso_token()
+    out = text(apply([tok]))
+    assert 'applied=1' in out
+    new_id = fake.entities['806']['creative_id']
+    assert new_id.startswith('new')
+    created = fake.entities[new_id]
+    link = created['object_story_spec']['link_data']
+    assert link['multi_share_optimized'] is False
+    assert link['child_attachments'] == \
+        fake.entities['cr-car']['object_story_spec']['link_data']['child_attachments']
+    # Enhancement opt-outs carried over, OPT_INs preserved verbatim.
+    feats = created['degrees_of_freedom_spec']['creative_features_spec']
+    assert feats['inline_comment'] == {'enroll_status': 'OPT_OUT'}
+    assert feats['image_animation'] == {'enroll_status': 'OPT_IN'}
+    assert created['url_tags'] == 'utm_source=Meta'
+
+
+def test_apply_multi_share_copy_mismatch_leaves_ad(fake):
+    tok = _mso_token()
+    fake.corrupt_create = True
+    out = text(apply([tok]))
+    assert 'copy_mismatch=1' in out
+    assert fake.entities['806']['creative_id'] == 'cr-car'
+    assert any(d.get('status') == 'DELETED' for _, d in fake.posts)
+
+
+def test_apply_multi_share_flip_on_create_blocks_swap(fake):
+    tok = _mso_token()
+    fake.flip_on_create = {'inline_comment'}
+    out = text(apply([tok]))
+    assert 'error=1' in out and 'OPT_IN although OPT_OUT was sent' in out
+    assert fake.entities['806']['creative_id'] == 'cr-car'
+
+
+def test_apply_multi_share_stale_on_dof_change(fake):
+    tok = _mso_token()
+    fake.entities['cr-car']['degrees_of_freedom_spec'][
+        'creative_features_spec']['text_generation'] = {'enroll_status': 'OPT_IN'}
+    out = text(apply([tok]))
+    assert 'stale=1' in out
+    assert fake.entities['806']['creative_id'] == 'cr-car'
+
+
+def test_apply_multi_share_already_applied(fake):
+    tok = _mso_token()
+    fake.entities['cr-car']['object_story_spec']['link_data'][
+        'multi_share_optimized'] = False
+    out = text(apply([tok]))
+    assert 'already_applied=1' in out
+    assert fake.entities['806']['creative_id'] == 'cr-car'
+
+
+# --------------------------- review fixes (adversarial round, 2026-12-01)
+
+def test_apply_expansion_dropped_container_is_verify_failed(fake):
+    """Finding 1: a flag Meta silently drops (back to UNSET) is NOT off.
+    The apply must report verify_failed, never applied."""
+    tok = _expansion_token()
+    fake.strip_targeting_keys = {'targeting_automation'}
+    out = text(apply([tok]))
+    assert 'verify_failed=1' in out
+    assert 'came back UNSET' in out and 'applied=1' not in out
+
+
+def test_apply_expansion_dropped_optimization_is_verify_failed(fake):
+    tok = _expansion_token('916', ['detailed_targeting'])
+    fake.strip_targeting_keys = {'targeting_optimization'}
+    out = text(apply([tok]))
+    assert 'verify_failed=1' in out and 'detailed_targeting' in out
+
+
+def test_expansion_dynamic_relaxation_key_flips(fake):
+    """Finding 2: relaxation keys are NOT allowlisted; a future key that
+    reads 1 must flip via ALL_ON like any other flag."""
+    fake.entities['916']['targeting']['targeting_relaxation_types']['future_relax'] = 1
+    out = preview({'entity_type': 'adset', 'entity_id': '916',
+                   'field': 'targeting_expansion_off', 'new_value': 'ALL_ON'})
+    toks, rows = tokens_of(out)
+    assert 'future_relax' in rows[0]['proposed']
+    out = text(apply([toks['916:targeting_expansion_off']]))
+    assert 'applied=1' in out
+    relax = fake.entities['916']['targeting']['targeting_relaxation_types']
+    assert relax['future_relax'] == 0
+
+
+def test_expansion_ambiguous_name_blocked(fake):
+    """Finding 4: a name present in BOTH containers is refused outright -
+    nothing may be written on a guess."""
+    fake.entities['916']['targeting']['targeting_automation']['lookalike'] = 1
+    out = preview({'entity_type': 'adset', 'entity_id': '916',
+                   'field': 'targeting_expansion_off', 'new_value': 'ALL_ON'})
+    assert 'blocked=1' in out and 'cannot opt out' in out and 'ready=0' in out
+
+
+def test_expansion_dynamic_ta_key_flips_in_place(fake):
+    fake.entities['917']['targeting']['targeting_automation'] = {'future_flag': 1}
+    out = preview({'entity_type': 'adset', 'entity_id': '917',
+                   'field': 'targeting_expansion_off', 'new_value': ['future_flag']})
+    toks, _ = tokens_of(out)
+    out = text(apply([toks['917:targeting_expansion_off']]))
+    assert 'applied=1' in out
+    ta = fake.entities['917']['targeting']['targeting_automation']
+    assert ta == {'future_flag': 0}
+    assert 'targeting_relaxation_types' not in fake.entities['917']['targeting']
+
+
+def test_expansion_non_scalar_value_refused(fake):
+    """Finding 7: a value that is not a 0/1 flag is never clobbered."""
+    fake.entities['916']['targeting']['targeting_automation'][
+        'individual_setting']['age'] = 'auto'
+    out = preview({'entity_type': 'adset', 'entity_id': '916',
+                   'field': 'targeting_expansion_off',
+                   'new_value': ['individual_setting.age']})
+    assert 'blocked=1' in out and 'cannot opt out' in out
+
+
+def test_apply_enh_carries_unknown_dof_subkeys(fake):
+    """Finding 5: dof sub-keys beside creative_features_spec ride along."""
+    fake.entities['cr-afs']['degrees_of_freedom_spec']['future_dof_section'] = \
+        {'mode': 'x'}
+    toks, _ = tokens_of(preview({'entity_type': 'ad', 'entity_id': '801',
+                                 'field': 'enhancements_off',
+                                 'new_value': 'ALL_ON'}))
+    out = text(apply(list(toks.values())))
+    assert 'applied=1' in out
+    new_id = fake.entities['801']['creative_id']
+    dof = fake.entities[new_id]['degrees_of_freedom_spec']
+    assert dof['future_dof_section'] == {'mode': 'x'}
+    assert 'creative_features_spec' in dof
+
+
+def test_apply_multi_share_carries_unknown_dof_subkeys(fake):
+    fake.entities['cr-car']['degrees_of_freedom_spec']['future_dof_section'] = \
+        {'mode': 'x'}
+    tok = _mso_token()
+    out = text(apply([tok]))
+    assert 'applied=1' in out
+    new_id = fake.entities['806']['creative_id']
+    dof = fake.entities[new_id]['degrees_of_freedom_spec']
+    assert dof['future_dof_section'] == {'mode': 'x'}
+    feats = dof['creative_features_spec']
+    assert feats['inline_comment'] == {'enroll_status': 'OPT_OUT'}

@@ -803,3 +803,108 @@ def test_paginated_page_guard():
     result = c._make_paginated_request('/x', max_pages=3)
     assert len(result['data']) == 3
     assert result['pages_truncated'] is True
+
+
+# ------------------------------------------- Advantage+ targeting (read side)
+
+ADSETS_WITH_ADVANTAGE = {
+    'data': [
+        {'id': '201', 'name': 'AS One', 'campaign_id': '101',
+         'effective_status': 'ACTIVE', 'daily_budget': '2500',
+         'created_time': '2026-01-05T10:00:00+0100',
+         'updated_time': '2026-01-05T10:00:00+0100',
+         'targeting': {
+             'age_min': 18, 'age_max': 65,
+             'geo_locations': {'countries': ['CH']},
+             'publisher_platforms': ['facebook', 'instagram'],
+             'facebook_positions': ['feed'],
+             'targeting_automation': {
+                 'advantage_audience': 1,
+                 'creative_audience_pairing': 0,
+                 'individual_setting': {'age': 0, 'gender': 1}},
+             'targeting_optimization': 'none',
+             'targeting_relaxation_types': {'lookalike': 1,
+                                            'custom_audience': 0}}},
+        # Old ad set: no automation keys at all, automatic placements.
+        {'id': '202', 'name': 'AS Two', 'campaign_id': '101',
+         'effective_status': 'ACTIVE',
+         'created_time': '2026-01-05T10:00:00+0100',
+         'updated_time': '2026-01-05T10:00:00+0100',
+         'targeting': {'age_min': 25, 'age_max': 44,
+                       'geo_locations': {'countries': ['CH']}}},
+    ],
+}
+
+
+def test_adsets_include_advantage_columns(fake):
+    fake.overrides['/adsets'] = ADSETS_WITH_ADVANTAGE
+    out = text(call('meta_ads_list_adsets', account_id='1', include_advantage=True))
+    assert 'targeting' in fake.last_params('/adsets')['fields']
+    rows = _csv_rows(out)
+    r1 = next(r for r in rows if r['id'] == '201')
+    assert r1['advantage_audience'] == 'ON'
+    assert r1['expansions_on'] == 'individual_setting.gender ¦ lookalike'
+    assert r1['expansions_off'] == '4'
+    assert r1['placements'] == 'facebook ¦ instagram'
+    r2 = next(r for r in rows if r['id'] == '202')
+    assert r2['advantage_audience'] == 'UNSET(defaults apply)'
+    assert r2['expansions_on'] == '(none)'
+    assert r2['placements'] == 'Advantage+(auto)'
+    assert 'targeting_expansion_off' in out       # semantics note printed
+    assert '"geo_locations"' not in out           # raw spec not dumped
+
+
+def test_adsets_advantage_not_fetched_by_default(fake):
+    out = text(call('meta_ads_list_adsets', account_id='1'))
+    assert 'targeting' not in fake.last_params('/adsets')['fields']
+    assert 'advantage_audience' not in out
+
+
+def test_adsets_raw_targeting_still_available_explicitly(fake):
+    fake.overrides['/adsets'] = ADSETS_WITH_ADVANTAGE
+    out = text(call('meta_ads_list_adsets', account_id='1',
+                    include_advantage=True, extra_fields=['targeting'],
+                    format='json'))
+    assert '"geo_locations"' in out  # explicit request keeps the raw spec
+
+
+# ------------------------------------------- carousel flags (read side)
+
+def test_creative_rows_carousel_flags(fake):
+    out = text(call('meta_ads_get_creatives', creative_ids=['401']))
+    rows = _csv_rows(out, header_prefix='creative_id,')
+    flags = {r['element']: r['text'] for r in rows}
+    assert flags['carousel_auto_order'] == 'ON(default)'
+    assert flags['carousel_end_card'] == 'ON(default)'
+
+
+def test_creative_rows_carousel_flags_explicit_off(fake):
+    import copy as copy_mod
+    import server as server_mod  # noqa: F401
+    creative = copy_mod.deepcopy(CREATIVES['401'])
+    creative['object_story_spec']['link_data']['multi_share_optimized'] = False
+    creative['object_story_spec']['link_data']['multi_share_end_card'] = True
+    fake.overrides['/401'] = creative
+    out = text(call('meta_ads_get_creatives', creative_ids=['401']))
+    rows = _csv_rows(out, header_prefix='creative_id,')
+    flags = {r['element']: r['text'] for r in rows}
+    assert flags['carousel_auto_order'] == 'OFF'
+    assert flags['carousel_end_card'] == 'ON'
+
+
+def test_adsets_advantage_non_flag_shapes_never_render_off(fake):
+    """A value that is not a 0/1 flag gets a '?' marker, never an OFF verdict
+    (absence-as-off is the doctrine violation the read side must avoid)."""
+    import copy as copy_mod
+    data = copy_mod.deepcopy(ADSETS_WITH_ADVANTAGE)
+    t = data['data'][0]['targeting']
+    t['targeting_automation']['creative_audience_pairing'] = {'nested': True}
+    t['targeting_automation']['advantage_audience'] = 'weird'
+    fake.overrides['/adsets'] = data
+    out = text(call('meta_ads_list_adsets', account_id='1', include_advantage=True))
+    rows = _csv_rows(out)
+    r1 = next(r for r in rows if r['id'] == '201')
+    assert r1['advantage_audience'] == "'weird'"
+    assert 'creative_audience_pairing?' in r1['expansions_on']
+    # expansions_off counts only explicit zeros: age=0, custom_audience=0.
+    assert r1['expansions_off'] == '3'

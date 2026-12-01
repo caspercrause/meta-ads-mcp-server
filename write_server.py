@@ -1,14 +1,20 @@
 """
 Meta (Facebook) Ads WRITE MCP server - budgets, end dates, and Advantage+
-creative enhancement opt-outs. Nothing else.
+opt-outs (creative enhancements, targeting expansions, carousel
+auto-ordering). Nothing else.
 
 Deliberately a separate server from the read-only reporting MCP, so the
 ability to change client accounts exists only where this server is
 explicitly connected (two-server architecture). Scope is intentionally
 tiny: change an EXISTING daily budget, lifetime budget or end date on a
-campaign or ad set, or turn Advantage+ creative enhancement features OFF
-on an ad (never on). It never changes statuses and never switches an
-entity between daily and lifetime budgeting.
+campaign or ad set, turn Advantage+ creative enhancement features OFF on
+an ad (never on), turn Advantage+ targeting expansion flags OFF on an ad
+set (never on; the targeting spec is read, only the automation flags are
+flipped, and the whole spec is written back and diffed afterwards), or
+turn carousel auto-ordering (multi_share_optimized) OFF on an ad. It
+never changes statuses and never switches an entity between daily and
+lifetime budgeting. Advantage+ placements has no API off-switch (off =
+choosing explicit placements, a human decision), so it is read-only.
 
 Enhancement opt-outs are the one place a creation happens, because Meta
 ad creatives are immutable (POST /{creative-id} accepts only
@@ -89,7 +95,23 @@ applying creates an exact copy of the creative with the features opted out, veri
 copy field-by-field against the original, and only then switches the ad to it; on any
 mismatch the ad is untouched. Warn the human: Meta typically re-reviews the ad and the
 swap can reset the learning phase. Catalog/template creatives are refused. Ads sharing
-one creative each need their own row - ads left out of the batch keep the old creative."""
+one creative each need their own row - ads left out of the batch keep the old creative.
+ADVANTAGE+ TARGETING EXPANSIONS: field='targeting_expansion_off' with
+entity_type='adset' turns audience expansion flags OFF on an ad set (never on).
+new_value is a list of names as the read server's expansions_on / advantage_audience
+columns show them (advantage_audience, individual_setting.age / .gender / .geo,
+detailed_targeting, lookalike, custom_audience, ...) or 'ALL_ON' (= every flag
+currently explicitly ON). The server reads the full targeting spec, flips ONLY those
+flags, writes the spec back, verifies every flag reads back with its explicit off
+value, and diffs the rest of the spec as the API returns it (a field Meta stores but
+never serializes on reads cannot be diffed). Warn the human: Meta counts this as a
+significant edit, so the learning phase can reset.
+CAROUSEL AUTO-ORDERING: field='multi_share_optimized_off' with entity_type='ad' and
+new_value='off' turns 'automatically show the best performing cards first' OFF on a
+link_data carousel ad (absent flag = ON, Meta's default). Applies via the same
+creative copy-and-swap as enhancements, carrying all enhancement opt-outs over.
+Advantage+ placements cannot be turned off via the API (no flag exists); choosing
+explicit placements is done in Ads Manager."""
 
 mcp = FastMCP("meta_ads_write", instructions=INSTRUCTIONS, include_fastmcp_meta=False)
 
@@ -143,7 +165,18 @@ OFFSET_ONE = frozenset({'CLP', 'COP', 'CRC', 'HUF', 'ISK', 'IDR',
                         'JPY', 'KRW', 'PYG', 'TWD', 'VND'})
 
 BudgetField = Literal['daily_budget', 'lifetime_budget']
-ChangeField = Literal['daily_budget', 'lifetime_budget', 'end_date', 'enhancements_off']
+ChangeField = Literal['daily_budget', 'lifetime_budget', 'end_date', 'enhancements_off',
+                      'targeting_expansion_off', 'multi_share_optimized_off']
+
+# Which entity_type each field may pair with; everything else is blocked.
+_FIELD_ENTITIES: Dict[str, Tuple[str, ...]] = {
+    'daily_budget': ('campaign', 'adset'),
+    'lifetime_budget': ('campaign', 'adset'),
+    'end_date': ('campaign', 'adset'),
+    'enhancements_off': ('ad',),
+    'multi_share_optimized_off': ('ad',),
+    'targeting_expansion_off': ('adset',),
+}
 
 _CAMPAIGN_FIELDS = ['id', 'name', 'effective_status', 'daily_budget',
                     'lifetime_budget', 'stop_time', 'start_time', 'account_id']
@@ -155,6 +188,13 @@ _ADSET_FIELDS = ['id', 'name', 'effective_status', 'daily_budget',
 # field the token cannot expand can never fail an otherwise applicable write.
 _ADSET_FIELDS_EXPANDED = _ADSET_FIELDS + ['campaign{id,daily_budget,lifetime_budget}',
                                           'promoted_object']
+# Targeting-expansion previews additionally need the spec itself plus the
+# campaign's buying_type (reservation flows reject automation changes) and
+# special ad categories (HEF restrictions); promoted_object stays because
+# Meta revalidates it on EVERY ad set update, catalog check included.
+_ADSET_FIELDS_TARGETING = _ADSET_FIELDS + [
+    'targeting', 'optimization_goal', 'promoted_object',
+    'campaign{id,buying_type,special_ad_categories}']
 
 # Advantage+ creative enhancement opt-out (ads). The creative fields cover
 # every content container seen in the live fleet census (2026-11-30, 153
@@ -358,32 +398,50 @@ def _build_opt_out_features(dof: Optional[Dict[str, Any]],
     return features, flipped, already
 
 
+def _dof_carry(dof: Optional[Dict[str, Any]],
+               features: Dict[str, Any]) -> Dict[str, Any]:
+    """degrees_of_freedom_spec for a copy: the given features plus every
+    OTHER dof sub-key carried verbatim (the live census only ever saw
+    creative_features_spec, but unknown sub-keys must never be dropped
+    silently)."""
+    out = {k: copy.deepcopy(v) for k, v in (dof or {}).items()
+           if k != 'creative_features_spec'}
+    out['creative_features_spec'] = features
+    return out
+
+
 def _all_off(dof: Optional[Dict[str, Any]], targets: List[str]) -> bool:
     """True when every target is already explicitly OPT_OUT."""
     _, flipped, _ = _build_opt_out_features(dof, targets)
     return not flipped
 
 
-def _parse_feature_targets(new_value: Any) -> Union[str, List[str]]:
-    """'ALL_ON' sentinel, or a deduplicated list of explicit feature keys."""
+def _parse_targets(new_value: Any, key_re: 're.Pattern[str]',
+                   field: str, what: str) -> Union[str, List[str]]:
+    """'ALL_ON' sentinel, or a deduplicated list of explicit target names."""
     if isinstance(new_value, (int, float)) and not isinstance(new_value, bool):
-        raise ValueError("enhancements_off takes feature names or 'ALL_ON', not a number")
+        raise ValueError(f"{field} takes {what} or 'ALL_ON', not a number")
     if isinstance(new_value, str):
         parts = [p for p in re.split(r'[,\s¦|]+', new_value.strip()) if p]
     else:
         parts = [str(p).strip() for p in list(new_value) if str(p).strip()]
     if not parts:
-        raise ValueError("enhancements_off needs feature names or 'ALL_ON'")
+        raise ValueError(f"{field} needs {what} or 'ALL_ON'")
     if any(p.upper() in ('ALL_ON', 'ALL') for p in parts):
         if len(parts) > 1:
-            raise ValueError("'ALL_ON' must be passed alone, not mixed with feature names")
+            raise ValueError(f"'ALL_ON' must be passed alone, not mixed with {what}")
         return 'ALL_ON'
-    bad = [p for p in parts if not _FEATURE_KEY_RE.fullmatch(p)]
+    bad = [p for p in parts if not key_re.fullmatch(p)]
     if bad:
         raise ValueError(
-            f"not valid feature keys: {' '.join(bad)}; keys are lowercase snake_case "
-            "exactly as the read server's enhancement columns show them")
+            f"not valid {what}: {' '.join(bad)}; names are lowercase snake_case "
+            "exactly as the read server's columns show them")
     return list(dict.fromkeys(parts))
+
+
+def _parse_feature_targets(new_value: Any) -> Union[str, List[str]]:
+    return _parse_targets(new_value, _FEATURE_KEY_RE,
+                          'enhancements_off', 'feature names')
 
 
 def _creative_copy_payload(creative: Dict[str, Any]) -> Dict[str, Any]:
@@ -586,6 +644,315 @@ def _preview_enhancements(change: Change, entity: Dict[str, Any],
     return {'cid': cid, 'old_h': _spec_hash(dof), 'feats': flipped}
 
 
+# ============================================================ targeting expansions
+
+# Expansion names that may be opted out even when absent from the spec:
+# Meta documents each with an explicit opt-out value AND a default-on
+# behavior for supported setups, so writing the opt-out is meaningful.
+# Everything else (individual_setting.* and dynamic targeting_automation
+# flags like creative_audience_pairing) must already be present.
+_EXPANSION_DEFAULT_ON = ('advantage_audience', 'detailed_targeting',
+                         'lookalike', 'custom_audience')
+_RELAXATION_KEYS = ('lookalike', 'custom_audience')
+# The three containers this tool may touch; the post-write drift diff
+# compares everything OUTSIDE them before vs after.
+_AUTOMATION_PATHS = ('targeting_automation', 'targeting_optimization',
+                     'targeting_relaxation_types')
+_EXPANSION_KEY_RE = re.compile(r'(?:individual_setting\.)?[a-z0-9_]{2,64}')
+
+
+def _parse_expansion_targets(new_value: Any) -> Union[str, List[str]]:
+    return _parse_targets(new_value, _EXPANSION_KEY_RE,
+                          'targeting_expansion_off', 'expansion names')
+
+
+def _expansions_on(t: Dict[str, Any]) -> List[str]:
+    """Expansion flag names explicitly ON in a targeting spec (dynamic:
+    unknown automation flags are included, never allowlisted away)."""
+    names: List[str] = []
+    ta = t.get('targeting_automation') or {}
+    if ta.get('advantage_audience') == 1:
+        names.append('advantage_audience')
+    for k, v in sorted(ta.items()):
+        if k not in ('advantage_audience', 'individual_setting') and v == 1:
+            names.append(k)
+    for k, v in sorted((ta.get('individual_setting') or {}).items()):
+        if v == 1:
+            names.append(f'individual_setting.{k}')
+    if t.get('targeting_optimization') == 'expansion_all':
+        names.append('detailed_targeting')
+    for k, v in sorted((t.get('targeting_relaxation_types') or {}).items()):
+        if v == 1:
+            names.append(k)
+    return list(dict.fromkeys(names))
+
+
+def _flip_expansion_off(t: Dict[str, Any], name: str) -> str:
+    """Set one expansion flag OFF in-place in a targeting spec copy.
+
+    Returns 'flipped' (was explicitly on), 'already' (explicitly off),
+    'absent' (no explicit value existed; an explicit opt-out was written),
+    or 'unknown' (nothing was changed: unknown name, a name present in two
+    containers at once, or a value that is not a 0/1 flag - never guess,
+    never clobber a shape Meta owns).
+    """
+    ta = t.get('targeting_automation')
+    if name == 'advantage_audience':
+        cur = (ta or {}).get('advantage_audience')
+        if cur == 0:
+            return 'already'
+        if cur not in (1, None):
+            return 'unknown'
+        t.setdefault('targeting_automation', {})['advantage_audience'] = 0
+        return 'flipped' if cur == 1 else 'absent'
+    if name == 'detailed_targeting':
+        cur = t.get('targeting_optimization')
+        if cur == 'none':
+            return 'already'
+        if cur not in ('expansion_all', None):
+            return 'unknown'
+        t['targeting_optimization'] = 'none'
+        return 'flipped' if cur == 'expansion_all' else 'absent'
+    if name.startswith('individual_setting.'):
+        key = name.split('.', 1)[1]
+        ind = (ta or {}).get('individual_setting') or {}
+        if key not in ind or ind[key] not in (0, 1):
+            return 'unknown'
+        if ind[key] == 0:
+            return 'already'
+        t['targeting_automation']['individual_setting'][key] = 0
+        return 'flipped'
+    # Dynamic names resolve by where they actually exist; the relaxation
+    # container is NOT allowlisted (the fleet grows undocumented keys).
+    relax = t.get('targeting_relaxation_types') or {}
+    in_relax = name in relax
+    in_ta = isinstance(ta, dict) and name in ta and name != 'individual_setting'
+    if in_relax and in_ta:
+        return 'unknown'  # ambiguous across containers - refuse, never guess
+    if in_relax:
+        if relax[name] not in (0, 1):
+            return 'unknown'
+        if relax[name] == 0:
+            return 'already'
+        t['targeting_relaxation_types'][name] = 0
+        return 'flipped'
+    if in_ta:
+        if ta[name] not in (0, 1):
+            return 'unknown'
+        if ta[name] == 0:
+            return 'already'
+        ta[name] = 0
+        return 'flipped'
+    if name in _RELAXATION_KEYS:
+        # Documented default-on opt-outs may be written even when absent.
+        t.setdefault('targeting_relaxation_types', {})[name] = 0
+        return 'absent'
+    return 'unknown'
+
+
+def _expansion_value(t: Dict[str, Any], name: str) -> Any:
+    """Current explicit value of an expansion flag (None = absent/ambiguous)."""
+    ta = t.get('targeting_automation') or {}
+    relax = t.get('targeting_relaxation_types') or {}
+    if name == 'advantage_audience':
+        return ta.get('advantage_audience')
+    if name == 'detailed_targeting':
+        return t.get('targeting_optimization')
+    if name.startswith('individual_setting.'):
+        return (ta.get('individual_setting') or {}).get(name.split('.', 1)[1])
+    in_relax = name in relax
+    in_ta = name in ta and name != 'individual_setting'
+    if in_relax and in_ta:
+        return None
+    if in_relax:
+        return relax.get(name)
+    return ta.get(name) if in_ta else None
+
+
+def _is_off_value(name: str, value: Any) -> bool:
+    return value == 'none' if name == 'detailed_targeting' else value == 0
+
+
+def _automation_view(t: Dict[str, Any]) -> Dict[str, Any]:
+    """Just the automation containers of a spec (for the api_value column)."""
+    return {k: t[k] for k in _AUTOMATION_PATHS if k in t}
+
+
+def _strip_automation(t: Dict[str, Any], drop_age_range: bool) -> Dict[str, Any]:
+    """Everything the tool must NOT change: the spec minus the automation
+    containers (and minus age_range when advantage_audience was flipped -
+    the one documented coupling, warned about at preview)."""
+    out = {k: v for k, v in t.items() if k not in _AUTOMATION_PATHS}
+    if drop_age_range:
+        out.pop('age_range', None)
+    return out
+
+
+def _preview_targeting_expansion(change: Change, entity: Dict[str, Any],
+                                 row: Dict[str, Any],
+                                 warnings: List[str]) -> Optional[Dict[str, Any]]:
+    """Validate a targeting expansion opt-out; fill row; return a token payload."""
+    t = entity.get('targeting')
+    if not isinstance(t, dict) or not t:
+        row['result'] = ('blocked: the ad set returned no targeting spec; '
+                         'refusing to write one blindly')
+        return None
+    campaign = entity.get('campaign') or {}
+    if str(campaign.get('buying_type') or '').upper() == 'RESERVED':
+        row['result'] = ('blocked: reservation (reach & frequency) buying; Meta '
+                         'does not support targeting automation in reservation '
+                         'flows - change this ad set in Ads Manager if at all')
+        return None
+
+    on = _expansions_on(t)
+    ta = t.get('targeting_automation') or {}
+    aa = ta.get('advantage_audience')
+    row['current'] = ' '.join(on) if on else \
+        ('(automation unset)' if 'targeting_automation' not in t else '(none on)')
+
+    try:
+        targets = _parse_expansion_targets(change.new_value)
+    except ValueError as e:
+        row['result'] = f'blocked: {e}'
+        return None
+    if targets == 'ALL_ON':
+        if not on:
+            if aa is None:
+                row['result'] = (
+                    'blocked: no expansion flag is explicitly ON and '
+                    'advantage_audience is UNSET (Meta defaults apply '
+                    'invisibly), so ALL_ON has nothing to flip. Name '
+                    "'advantage_audience' (or other flags) explicitly to "
+                    'write explicit opt-outs')
+            else:
+                row['result'] = 'no_change: nothing is explicitly ON to flip'
+            return None
+        targets = list(on)
+
+    new_t = copy.deepcopy(t)
+    flipped: List[str] = []
+    already: List[str] = []
+    unset: List[str] = []
+    for name in targets:
+        state = _flip_expansion_off(new_t, name)
+        if state == 'flipped':
+            flipped.append(name)
+        elif state == 'already':
+            already.append(name)
+        elif state == 'absent':
+            if name not in _EXPANSION_DEFAULT_ON:
+                row['result'] = f'blocked: {name} is not present on this ad set'
+                return None
+            unset.append(name)
+        else:
+            known = list(dict.fromkeys(
+                on + [f'individual_setting.{k}'
+                      for k in (ta.get('individual_setting') or {})]
+                + list(_EXPANSION_DEFAULT_ON)))
+            row['result'] = (f"blocked: cannot opt out '{name}' (unknown name, "
+                             "present in two containers at once, or not a 0/1 "
+                             f"flag); this ad set accepts: {' '.join(known)}")
+            return None
+    if already:
+        warnings.append(f"already OFF: {' '.join(already)}")
+    if unset:
+        warnings.append(
+            f"currently UNSET (Meta defaults may apply): {' '.join(unset)}; "
+            'this writes an explicit opt-out. Meta refuses some flags on '
+            'unsupported objectives - the apply error will say so')
+    changed = flipped + unset
+    if not changed:
+        row['result'] = 'no_change: every requested flag is already OFF'
+        return None
+
+    row['proposed'] = ' '.join(changed)
+    row['api_value'] = _canonical(_automation_view(new_t))
+    row['change'] = f'{len(changed)} expansion flags -> OFF'
+    warnings.append(
+        'applies by re-writing the full targeting spec with ONLY these flags '
+        'changed, then verifying the flags read back off and nothing else '
+        'visible to the API moved; Meta counts targeting changes as a '
+        'significant edit, so the learning phase can reset')
+    if 'advantage_audience' in changed and t.get('age_range'):
+        warnings.append(
+            f"age: the Advantage+ age suggestion {t['age_range']} stops "
+            f"applying; the hard range stays {t.get('age_min')}-{t.get('age_max')} "
+            '- adjust ages in Ads Manager if the client wants the narrow range')
+    cats = [c for c in (campaign.get('special_ad_categories') or []) if c != 'NONE']
+    if cats:
+        warnings.append(f"special ad category {' '.join(cats)}: Meta restricts "
+                        'targeting options for this campaign; explicit opt-outs '
+                        'are still accepted per v26 but delivery stays constrained')
+    row['result'] = 'ready'
+    return {'th': _spec_hash(t), 'tg': changed}
+
+
+def _preview_multi_share(change: Change, entity: Dict[str, Any],
+                         row: Dict[str, Any],
+                         warnings: List[str]) -> Optional[Dict[str, Any]]:
+    """Validate a carousel auto-ordering opt-out; fill row; return a payload."""
+    creative = entity.get('creative') or {}
+    cid = str(creative.get('id') or '')
+    if not cid:
+        row['result'] = 'blocked: ad has no creative'
+        return None
+    if creative.get('product_set_id') or creative.get('template_url'):
+        row['result'] = ('blocked: catalog/dynamic creative (product set or '
+                         'template); change this ad in Ads Manager')
+        return None
+    if creative.get('object_story_id'):
+        row['result'] = ('blocked: the creative references an existing post '
+                         '(object_story_id); the carousel flag lives on the '
+                         'post itself and cannot be changed by copying the '
+                         'creative - republish the ad in Ads Manager')
+        return None
+    link = (creative.get('object_story_spec') or {}).get('link_data') or {}
+    children = link.get('child_attachments') or []
+    if not children:
+        row['result'] = ('blocked: not a link_data carousel (no '
+                         'child_attachments); multi_share_optimized does not '
+                         'apply to this creative')
+        return None
+
+    mso = link.get('multi_share_optimized')
+    row['current'] = 'ON(default)' if mso is None else ('ON' if mso else 'OFF')
+    if str(change.new_value).strip().lower() != 'off':
+        row['result'] = ("blocked: new_value must be 'off' "
+                         '(this tool only turns auto-ordering off, never on)')
+        return None
+    if mso is False:
+        row['result'] = 'no_change: carousel auto-ordering is already OFF'
+        return None
+    if len(children) > 5:
+        row['result'] = (f'blocked: the carousel has {len(children)} cards; '
+                         'with auto-ordering off Meta allows at most 5 - trim '
+                         'the cards in Ads Manager first')
+        return None
+    dof = creative.get('degrees_of_freedom_spec')
+    if (_features_of(dof).get(LEGACY_BUNDLE) or {}).get('enroll_status') == 'OPT_IN':
+        row['result'] = ('blocked: the legacy standard_enhancements bundle is '
+                         'OPT_IN on this creative and cannot be carried onto a '
+                         'copy; opt the enhancements out first '
+                         "(enhancements_off with 'standard_enhancements' or "
+                         "'ALL_ON'), then re-preview this change")
+        return None
+
+    row['proposed'] = 'OFF'
+    row['api_value'] = 'multi_share_optimized=false'
+    row['change'] = 'carousel auto-order -> OFF'
+    warnings.append(
+        'applies by creating an exact copy of the creative with '
+        'multi_share_optimized=false and switching the ad to it (Meta '
+        'creatives are immutable); every enhancement opt-out on the creative '
+        'is carried over unchanged. Meta typically re-reviews the ad and this '
+        'counts as a significant edit, so the learning phase can reset')
+    warnings.append('the copy posts the same content as a new post: '
+                    'likes/comments on the current post do not carry over')
+    row['result'] = 'ready'
+    return {'cid': cid, 'osh': _spec_hash(creative.get('object_story_spec')),
+            'dh': _spec_hash(dof)}
+
+
 # ============================================================ preview
 
 def _date_param(entity_type: str) -> str:
@@ -593,11 +960,13 @@ def _date_param(entity_type: str) -> str:
 
 
 def _fetch_entity(client: FacebookAdsClient, change_type: str, entity_id: str,
-                  expand: bool = False) -> Dict[str, Any]:
+                  expand: bool = False, field: str = '') -> Dict[str, Any]:
     if change_type == 'campaign':
         fields = _CAMPAIGN_FIELDS
     elif change_type == 'ad':
         fields = _AD_FIELDS
+    elif field == 'targeting_expansion_off':
+        fields = _ADSET_FIELDS_TARGETING if expand else _ADSET_FIELDS + ['targeting']
     else:
         fields = _ADSET_FIELDS_EXPANDED if expand else _ADSET_FIELDS
     return client.get_object(entity_id, fields)
@@ -823,7 +1192,7 @@ def _preview_end_date(change: Change, entity: Dict[str, Any], currency: str,
 
 
 @mcp.tool(name="meta_ads_preview_changes",
-          annotations={"title": "Preview Meta Budget / End-Date / Enhancement Changes (read-only)",
+          annotations={"title": "Preview Meta Budget / End-Date / Advantage+ Changes (read-only)",
                        "readOnlyHint": True, "destructiveHint": False,
                        "idempotentHint": True, "openWorldHint": True},
           output_schema=None)
@@ -831,17 +1200,21 @@ def meta_ads_preview_changes(
     changes: List[Change],
     format: Format = "compact",
 ) -> str:
-    """Diff proposed budget / end-date / enhancement changes against live values. Step 1 of 2.
+    """Diff proposed budget / end-date / Advantage+ opt-out changes against live values. Step 1 of 2.
 
     Args:
         changes: Up to 50 of {entity_type: 'campaign'|'adset'|'ad', entity_id,
             field: 'daily_budget'|'lifetime_budget'|'end_date'|
-            'enhancements_off', new_value, override}. Budgets in ACCOUNT
-            CURRENCY UNITS (515.5 = CHF 515.50), never cents; end_date
-            'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM' in the account timezone
-            (defaults to 23:59) and belongs on AD SETS (campaign stop_time
-            is derived). enhancements_off pairs with entity_type 'ad';
-            new_value is feature keys or 'ALL_ON' (see server instructions).
+            'enhancements_off'|'targeting_expansion_off'|
+            'multi_share_optimized_off', new_value, override}. Budgets in
+            ACCOUNT CURRENCY UNITS (515.5 = CHF 515.50), never cents;
+            end_date 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM' in the account
+            timezone (defaults to 23:59) and belongs on AD SETS (campaign
+            stop_time is derived). enhancements_off pairs with 'ad'
+            (new_value: feature keys or 'ALL_ON'); targeting_expansion_off
+            pairs with 'adset' (new_value: expansion names or 'ALL_ON');
+            multi_share_optimized_off pairs with 'ad' (new_value: 'off').
+            Semantics in the server instructions.
         format: 'compact' (CSV, default) or 'json'.
 
     Returns:
@@ -887,14 +1260,15 @@ def meta_ads_preview_changes(
             warnings: List[str] = []
             payload_core: Optional[Dict[str, Any]] = None
             try:
-                if (change.field == 'enhancements_off') != (change.entity_type == 'ad'):
+                allowed = _FIELD_ENTITIES[change.field]
+                if change.entity_type not in allowed:
                     row['result'] = (
-                        "blocked: field 'enhancements_off' pairs only with "
-                        "entity_type 'ad'; budgets and end dates pair with "
-                        "'campaign'/'adset'")
+                        f"blocked: field '{change.field}' pairs only with "
+                        f"entity_type {' / '.join(repr(a) for a in allowed)}")
                 else:
                     entity = _fetch_entity(client, change.entity_type,
-                                           str(change.entity_id), expand=True)
+                                           str(change.entity_id), expand=True,
+                                           field=change.field)
                     row['name'] = entity.get('name')
                     status = entity.get('effective_status')
                     row['status'] = status
@@ -918,6 +1292,12 @@ def meta_ads_preview_changes(
                                 client, row, warnings)
                         elif change.field == 'enhancements_off':
                             payload_core = _preview_enhancements(
+                                change, entity, row, warnings)
+                        elif change.field == 'targeting_expansion_off':
+                            payload_core = _preview_targeting_expansion(
+                                change, entity, row, warnings)
+                        elif change.field == 'multi_share_optimized_off':
+                            payload_core = _preview_multi_share(
                                 change, entity, row, warnings)
                         else:
                             payload_core = _preview_budget(
@@ -1064,6 +1444,79 @@ def _check_auth(approval_code: str) -> Optional[str]:
     return None
 
 
+def _swap_to_copy(client: FacebookAdsClient, eid: str, ad: Dict[str, Any],
+                  expected_creative: Dict[str, Any], create_data: Dict[str, Any],
+                  intended_features: Dict[str, Any], field: str,
+                  row: Dict[str, Any], batch_id: str) -> Optional[Tuple[str, List[str]]]:
+    """Create a creative copy, verify it, swap the ad to it, verify the swap.
+
+    Shared by every field that changes something on an immutable creative.
+    expected_creative is what the copy MUST read back as (content-wise);
+    intended_features is the full enhancement spec the copy must carry.
+    Returns (new creative id, features absent on read-back) on success,
+    None otherwise with row filled; the ad is untouched on every pre-swap
+    failure (the copy is discarded).
+    """
+    live_cid = str((ad.get('creative') or {}).get('id') or '')
+    created = client.create_ad_creative(str(ad.get('account_id') or ''), create_data)
+    new_id = str(created.get('id') or '')
+    if not new_id:
+        row['status'] = 'error'
+        row['detail'] = f'creative creation returned no id: {created!r}'
+        return None
+
+    try:
+        new_creative = client.get_object(new_id, _CREATIVE_FIELDS.split(','))
+        mismatch = _content_mismatch(expected_creative, new_creative)
+        read_back = _features_of(new_creative.get('degrees_of_freedom_spec'))
+        # Verify the WHOLE intended spec, not just the targets: a carried
+        # entry that comes back OPT_IN would re-enable a feature the
+        # operator already had off.
+        still_on = [k for k, v in intended_features.items()
+                    if v.get('enroll_status') == 'OPT_OUT'
+                    and (read_back.get(k) or {}).get('enroll_status') == 'OPT_IN']
+        absent = [k for k in intended_features if k not in read_back]
+    except Exception:
+        # Nothing was switched yet, so discarding the copy is always safe here.
+        _discard_creative(client, new_id)
+        raise
+    if mismatch:
+        _discard_creative(client, new_id)
+        row['status'] = 'copy_mismatch'
+        row['detail'] = (f'copy verification failed on {mismatch}: the new '
+                         f'creative does not match the intended result, so the '
+                         f'ad was NOT switched (copy {new_id} marked deleted)')
+        logger.warning('copy_mismatch ad %s creative %s copy %s field %s batch=%s',
+                       eid, live_cid, new_id, mismatch, batch_id)
+        return None
+    if still_on:
+        _discard_creative(client, new_id)
+        row['status'] = 'error'
+        row['detail'] = (f"Meta returned the copy with {' '.join(still_on)} "
+                         'OPT_IN although OPT_OUT was sent; the ad was NOT switched')
+        return None
+
+    client.update_object(eid, {'creative': json.dumps({'creative_id': new_id})})
+    verify = client.get_object(eid, ['id', 'creative{id}'])
+    verify_cid = str((verify.get('creative') or {}).get('id') or '')
+    if verify_cid != new_id:
+        # The copy is deliberately NOT discarded here: Meta may have accepted
+        # the swap with delayed propagation, and deleting a creative an ad
+        # might now be using would break the ad. The orphan is named in the
+        # log and output so it can be cleaned up manually if the swap truly
+        # failed.
+        row['status'] = 'verify_failed'
+        row['detail'] = (f'post-write read shows creative {verify_cid or "?"}, '
+                         f'expected {new_id}; Meta may have silently refused the '
+                         f'swap (copy {new_id} was kept in case the swap lands late)')
+        logger.warning('verify_failed ad %s "%s" act=%s %s: '
+                       'post-write creative %r, expected %r batch=%s',
+                       eid, ad.get('name') or '?', ad.get('account_id') or '?',
+                       field, verify_cid, new_id, batch_id)
+        return None
+    return new_id, absent
+
+
 def _apply_enhancements(client: FacebookAdsClient, payload: Dict[str, Any],
                         row: Dict[str, Any], approver: Optional[str],
                         batch_id: str) -> None:
@@ -1099,63 +1552,12 @@ def _apply_enhancements(client: FacebookAdsClient, payload: Dict[str, Any],
     new_features, flipped, _ = _build_opt_out_features(live_dof, feats)
     create_data = _creative_copy_payload(creative)
     create_data['degrees_of_freedom_spec'] = json.dumps(
-        {'creative_features_spec': new_features})
-    created = client.create_ad_creative(str(ad.get('account_id') or ''), create_data)
-    new_id = str(created.get('id') or '')
-    if not new_id:
-        row['status'] = 'error'
-        row['detail'] = f'creative creation returned no id: {created!r}'
+        _dof_carry(live_dof, new_features))
+    result = _swap_to_copy(client, eid, ad, creative, create_data, new_features,
+                           'enhancements_off', row, batch_id)
+    if result is None:
         return
-
-    try:
-        new_creative = client.get_object(new_id, _CREATIVE_FIELDS.split(','))
-        mismatch = _content_mismatch(creative, new_creative)
-        read_back = _features_of(new_creative.get('degrees_of_freedom_spec'))
-        # Verify the WHOLE intended spec, not just the targets: a carried
-        # entry that comes back OPT_IN would re-enable a feature the
-        # operator already had off.
-        still_on = [k for k, v in new_features.items()
-                    if v.get('enroll_status') == 'OPT_OUT'
-                    and (read_back.get(k) or {}).get('enroll_status') == 'OPT_IN']
-        absent = [k for k in new_features if k not in read_back]
-    except Exception:
-        # Nothing was switched yet, so discarding the copy is always safe here.
-        _discard_creative(client, new_id)
-        raise
-    if mismatch:
-        _discard_creative(client, new_id)
-        row['status'] = 'copy_mismatch'
-        row['detail'] = (f'copy verification failed on {mismatch}: the new '
-                         f'creative does not match the original, so the ad was '
-                         f'NOT switched (copy {new_id} marked deleted)')
-        logger.warning('copy_mismatch ad %s creative %s copy %s field %s batch=%s',
-                       eid, live_cid, new_id, mismatch, batch_id)
-        return
-    if still_on:
-        _discard_creative(client, new_id)
-        row['status'] = 'error'
-        row['detail'] = (f"Meta returned the copy with {' '.join(still_on)} "
-                         'OPT_IN although OPT_OUT was sent; the ad was NOT switched')
-        return
-
-    client.update_object(eid, {'creative': json.dumps({'creative_id': new_id})})
-    verify = client.get_object(eid, ['id', 'creative{id}'])
-    verify_cid = str((verify.get('creative') or {}).get('id') or '')
-    if verify_cid != new_id:
-        # The copy is deliberately NOT discarded here: Meta may have accepted
-        # the swap with delayed propagation, and deleting a creative an ad
-        # might now be using would break the ad. The orphan is named in the
-        # log and output so it can be cleaned up manually if the swap truly
-        # failed.
-        row['status'] = 'verify_failed'
-        row['detail'] = (f'post-write read shows creative {verify_cid or "?"}, '
-                         f'expected {new_id}; Meta may have silently refused the '
-                         f'swap (copy {new_id} was kept in case the swap lands late)')
-        logger.warning('verify_failed ad %s "%s" act=%s enhancements_off: '
-                       'post-write creative %r, expected %r batch=%s',
-                       eid, ad.get('name') or '?', ad.get('account_id') or '?',
-                       verify_cid, new_id, batch_id)
-        return
+    new_id, absent = result
 
     row['applied'] = ' '.join(flipped)
     row['status'] = 'applied'
@@ -1171,8 +1573,177 @@ def _apply_enhancements(client: FacebookAdsClient, payload: Dict[str, Any],
                 approver or 'password', batch_id)
 
 
+def _apply_multi_share(client: FacebookAdsClient, payload: Dict[str, Any],
+                       row: Dict[str, Any], approver: Optional[str],
+                       batch_id: str) -> None:
+    """Apply one previewed carousel auto-ordering opt-out via copy and swap.
+
+    The copy is the original creative with ONLY link_data.multi_share_optimized
+    forced to false; the full enhancement spec is carried over (normalized the
+    same way enhancement copies are), so this can never undo an earlier
+    enhancements_off.
+    """
+    eid = payload['id']
+    cid = str(payload['cid'])
+    osh, dh = str(payload['osh']), str(payload['dh'])
+    ad = _fetch_entity(client, 'ad', eid)
+    row['name'] = ad.get('name')
+    creative = ad.get('creative') or {}
+    live_cid = str(creative.get('id') or '')
+    oss = creative.get('object_story_spec') or {}
+    link = oss.get('link_data') or {}
+    mso = link.get('multi_share_optimized')
+    row['previous'] = 'ON(default)' if mso is None else ('ON' if mso else 'OFF')
+
+    if mso is False:
+        row['applied'] = 'multi_share_optimized'
+        row['status'] = 'already_applied'
+        row['detail'] = f'creative {live_cid} already has carousel auto-ordering OFF'
+        return
+    live_dof = creative.get('degrees_of_freedom_spec')
+    if (live_cid != cid or _spec_hash(creative.get('object_story_spec')) != osh
+            or _spec_hash(live_dof) != dh):
+        row['status'] = 'stale'
+        row['detail'] = ('the ad creative or its specs changed since the '
+                         'preview; re-run meta_ads_preview_changes')
+        return
+    if not link.get('child_attachments'):
+        row['status'] = 'error'
+        row['detail'] = 'creative is no longer a link_data carousel; re-preview'
+        return
+
+    expected = copy.deepcopy(creative)
+    expected['object_story_spec']['link_data']['multi_share_optimized'] = False
+    create_data = _creative_copy_payload(expected)
+    intended_features: Dict[str, Any] = {}
+    if live_dof is not None:
+        # Same normalization as enhancement copies: the unsendable legacy
+        # bundle key is dropped, an OPT_OUT bundle becomes explicit
+        # sub-feature opt-outs (an OPT_IN bundle was blocked at preview).
+        intended_features, _, _ = _build_opt_out_features(live_dof, [])
+        create_data['degrees_of_freedom_spec'] = json.dumps(
+            _dof_carry(live_dof, intended_features))
+    result = _swap_to_copy(client, eid, ad, expected, create_data,
+                           intended_features, 'multi_share_optimized_off',
+                           row, batch_id)
+    if result is None:
+        return
+    new_id, absent = result
+
+    row['applied'] = 'multi_share_optimized'
+    row['status'] = 'applied'
+    detail = f'creative {live_cid} -> {new_id} (carousel auto-ordering OFF)'
+    if absent:
+        detail += (f"; note: {' '.join(absent)} came back unset on the copy "
+                   '(Meta drops entries it deems inapplicable)')
+    row['detail'] = detail
+    logger.info('applied ad %s "%s" act=%s multi_share_optimized_off: '
+                'creative %s -> %s approved_by=%s batch=%s',
+                eid, ad.get('name') or '?', ad.get('account_id') or '?',
+                live_cid, new_id, approver or 'password', batch_id)
+
+
+def _apply_targeting_expansion(client: FacebookAdsClient, payload: Dict[str, Any],
+                               row: Dict[str, Any], approver: Optional[str],
+                               batch_id: str) -> None:
+    """Apply one previewed targeting expansion opt-out.
+
+    Order of safety checks: already-applied -> optimistic lock (hash of the
+    full live targeting spec) -> flip ONLY the targeted flags on a deep copy
+    -> write the spec back -> verify the flags are off AND diff everything
+    outside the automation containers before vs after (any drift is
+    reported loudly as applied_drift).
+    """
+    eid = payload['id']
+    old_h = str(payload['th'])
+    targets = [str(t) for t in payload['tg']]
+    adset = _fetch_entity(client, 'adset', eid, field='targeting_expansion_off')
+    row['name'] = adset.get('name')
+    live_t = adset.get('targeting')
+    if not isinstance(live_t, dict) or not live_t:
+        row['status'] = 'error'
+        row['detail'] = 'the ad set returned no targeting spec; nothing was written'
+        return
+    on_now = _expansions_on(live_t)
+    row['previous'] = ' '.join(on_now) if on_now else '(none on)'
+
+    new_t = copy.deepcopy(live_t)
+    states = {name: _flip_expansion_off(new_t, name) for name in targets}
+    if all(s == 'already' for s in states.values()):
+        row['applied'] = ' '.join(targets)
+        row['status'] = 'already_applied'
+        row['detail'] = 'every targeted flag is already explicitly OFF'
+        return
+    if _spec_hash(live_t) != old_h:
+        row['status'] = 'stale'
+        row['detail'] = ('the targeting spec changed since the preview; '
+                         're-run meta_ads_preview_changes')
+        return
+    unknown = [n for n, s in states.items() if s == 'unknown']
+    if unknown:
+        row['status'] = 'stale'
+        row['detail'] = (f"{' '.join(unknown)} no longer present on the spec; "
+                         're-run meta_ads_preview_changes')
+        return
+
+    client.update_object(eid, {'targeting': json.dumps(new_t)})
+    read_t = (_fetch_entity(client, 'adset', eid,
+                            field='targeting_expansion_off').get('targeting')
+              or {})
+    # Every target must read back with its EXPLICIT off value. A flag that
+    # merely disappeared is NOT off: absent means Meta defaults (often ON),
+    # and Meta is live-verified to sometimes answer success while silently
+    # swallowing parts of a write.
+    still_on = [n for n in targets if n in _expansions_on(read_t)]
+    dropped = [n for n in targets if n not in still_on
+               and not _is_off_value(n, _expansion_value(read_t, n))]
+    if still_on or dropped:
+        bits = []
+        if still_on:
+            bits.append(f"still ON: {' '.join(still_on)}")
+        if dropped:
+            bits.append('came back UNSET - Meta dropped the explicit '
+                        f"opt-out: {' '.join(dropped)}")
+        row['status'] = 'verify_failed'
+        row['detail'] = ('post-write read shows ' + '; '.join(bits)
+                         + '; the write did not stick as sent - check the '
+                           'ad set in Ads Manager')
+        logger.warning('verify_failed adset %s "%s" act=%s targeting_expansion_off: '
+                       '%s batch=%s', eid, adset.get('name') or '?',
+                       adset.get('account_id') or '?', '; '.join(bits), batch_id)
+        return
+    aa_flipped = 'advantage_audience' in targets
+    pre = _strip_automation(live_t, aa_flipped)
+    post = _strip_automation(read_t, aa_flipped)
+    if _canonical(pre) != _canonical(post):
+        drifted = sorted(k for k in set(pre) | set(post)
+                         if _canonical(pre.get(k)) != _canonical(post.get(k)))
+        row['applied'] = ' '.join(targets)
+        row['status'] = 'applied_drift'
+        row['detail'] = ('the flags are OFF, but these targeting keys read '
+                         f"back changed: {' '.join(drifted)}; inspect the ad "
+                         'set in Ads Manager before touching anything else')
+        logger.warning('applied_drift adset %s "%s" act=%s '
+                       'targeting_expansion_off: %s OFF, drift on %s '
+                       'approved_by=%s batch=%s',
+                       eid, adset.get('name') or '?', adset.get('account_id') or '?',
+                       ' '.join(targets), ' '.join(drifted),
+                       approver or 'password', batch_id)
+        return
+
+    row['applied'] = ' '.join(targets)
+    row['status'] = 'applied'
+    already = sorted(n for n, s in states.items() if s == 'already')
+    row['detail'] = ('targeting spec rewritten with only these flags changed'
+                     + (f" (already off: {' '.join(already)})" if already else ''))
+    logger.info('applied adset %s "%s" act=%s targeting_expansion_off: %s OFF '
+                'approved_by=%s batch=%s',
+                eid, adset.get('name') or '?', adset.get('account_id') or '?',
+                ' '.join(targets), approver or 'password', batch_id)
+
+
 @mcp.tool(name="meta_ads_apply_changes",
-          annotations={"title": "Apply Meta Budget / End-Date / Enhancement Changes (writes!)",
+          annotations={"title": "Apply Meta Budget / End-Date / Advantage+ Changes (writes!)",
                        "readOnlyHint": False, "destructiveHint": True,
                        "idempotentHint": True, "openWorldHint": True},
           output_schema=None)
@@ -1194,10 +1765,12 @@ def meta_ads_apply_changes(
     Returns:
         Summary counts, then one row per token: previous, applied, status
         (applied / already_applied / stale / invalid / error /
-        verify_failed / copy_mismatch), detail. Rows are independent;
-        stale rows (live value changed since preview) need a fresh
-        preview. copy_mismatch means an enhancement opt-out's creative
-        copy did not match the original, so the ad was left untouched.
+        verify_failed / copy_mismatch / applied_drift), detail. Rows are
+        independent; stale rows (live value changed since preview) need a
+        fresh preview. copy_mismatch means a creative copy did not match
+        the intended result, so the ad was left untouched. applied_drift
+        means a targeting write landed but other targeting keys read back
+        changed - inspect in Ads Manager.
     """
     try:
         # Cheap batch validation runs BEFORE auth so a rejected call never
@@ -1235,8 +1808,11 @@ def meta_ads_apply_changes(
             try:
                 etype, eid, field = payload['t'], payload['id'], payload['f']
                 row.update({'entity': etype, 'id': eid, 'field': field})
-                if field == 'enhancements_off':
-                    _apply_enhancements(client, payload, row, approver, batch_id)
+                handler = {'enhancements_off': _apply_enhancements,
+                           'targeting_expansion_off': _apply_targeting_expansion,
+                           'multi_share_optimized_off': _apply_multi_share}.get(field)
+                if handler:
+                    handler(client, payload, row, approver, batch_id)
                     if row['status'] == 'error':
                         logger.warning("error %s %s %s: %s batch=%s",
                                        row.get('entity'), row.get('id'),
